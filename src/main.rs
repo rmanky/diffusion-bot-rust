@@ -4,10 +4,13 @@ use commands::CommandDelegate;
 use dotenv::dotenv;
 use std::{env, error::Error, sync::Arc, time::Duration};
 use twilight_cache_inmemory::DefaultInMemoryCache;
-use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt};
+use twilight_gateway::{ConfigBuilder, Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt};
 use twilight_http::Client as HttpClient;
 use twilight_model::{
-    gateway::{payload::outgoing::UpdatePresence, presence::Status},
+    gateway::{
+        payload::outgoing::{update_presence::UpdatePresencePayload, UpdatePresence},
+        presence::Status,
+    },
     id::{marker::ApplicationMarker, Id},
 };
 
@@ -24,13 +27,21 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let token = env::var("DISCORD_TOKEN")?;
 
-    let intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES;
+    let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES;
 
-    let mut shard = Shard::new(ShardId::new(0, 1), token.clone(), intents);
+    let initial_presence =
+        UpdatePresencePayload::new(vec![get_random_activity()], false, None, Status::Online)
+            .unwrap();
+    let config = ConfigBuilder::new(token.clone(), intents)
+        .presence(initial_presence)
+        .build();
+    let mut shard = Shard::with_config(ShardId::ONE, config);
     let sender = shard.sender();
 
     tokio::spawn(async move {
         loop {
+            tokio::time::sleep(Duration::from_secs(1800)).await;
+
             let activity = get_random_activity();
             let presence =
                 UpdatePresence::new(vec![activity], false, None, Status::Online).unwrap();
@@ -39,8 +50,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             if let Err(e) = sender.command(&presence) {
                 log::error!("Failed to send presence update: {}", e);
             }
-
-            tokio::time::sleep(Duration::from_secs(1800)).await;
         }
     });
 
@@ -78,14 +87,18 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .id
         .get();
 
-    let application_id = twilight_client
+    let application = twilight_client
         .current_user_application()
         .await?
         .model()
-        .await?
-        .id;
+        .await?;
+    let application_id = application.id;
 
-    log::info!("Authenticated as bot user {bot_user_id} (app {application_id})");
+    log::info!(
+        "Authenticated as bot user {bot_user_id} (app {application_id}, interactions_endpoint_url={:?}, flags={:?})",
+        application.interactions_endpoint_url,
+        application.flags
+    );
 
     let command_data = Arc::new(CommandDelegateData {
         reqwest_client: reqwest::Client::new(),
@@ -135,6 +148,14 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             Event::GatewayHeartbeatAck => log::debug!("Received GatewayHeartbeatAck"),
             Event::InteractionCreate(i) => {
                 log::info!("Received interaction id={} kind={:?}", i.id, i.kind);
+            }
+            Event::MessageCreate(m) => {
+                log::debug!(
+                    "MessageCreate channel={} guild={:?} author={}",
+                    m.channel_id,
+                    m.guild_id,
+                    m.author.id
+                );
             }
             _ => {}
         }
