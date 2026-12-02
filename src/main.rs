@@ -46,7 +46,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             let presence =
                 UpdatePresence::new(vec![activity], false, None, Status::Online).unwrap();
 
-            log::debug!("Queueing presence update: {:?}", presence.d.status);
             if let Err(e) = sender.command(&presence) {
                 log::error!("Failed to send presence update: {}", e);
             }
@@ -87,18 +86,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .id
         .get();
 
-    let application = twilight_client
+    let application_id = twilight_client
         .current_user_application()
         .await?
         .model()
-        .await?;
-    let application_id = application.id;
-
-    log::info!(
-        "Authenticated as bot user {bot_user_id} (app {application_id}, interactions_endpoint_url={:?}, flags={:?})",
-        application.interactions_endpoint_url,
-        application.flags
-    );
+        .await?
+        .id;
 
     let command_data = Arc::new(CommandDelegateData {
         reqwest_client: reqwest::Client::new(),
@@ -113,8 +106,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     interaction_client
         .set_global_commands(&command_data.command_definitions())
         .await?;
-
-    log::info!("Registered global slash commands; connecting to Discord gateway...");
 
     let cache = DefaultInMemoryCache::builder()
         .message_cache_size(10)
@@ -131,31 +122,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
         match &event {
             Event::Ready(ready) => {
-                log::info!(
-                    "Discord gateway ready (user={} id={} guilds={} session={})",
-                    ready.user.name,
-                    ready.user.id,
-                    ready.guilds.len(),
-                    ready.session_id
-                );
+                log::info!("Discord gateway ready (session {})", ready.session_id);
             }
             Event::Resumed => log::info!("Discord gateway resumed"),
             Event::GatewayClose(frame) => log::warn!("Discord gateway closed: {frame:?}"),
             Event::GatewayInvalidateSession(resumable) => {
                 log::warn!("Discord gateway invalidated session (resumable={resumable})");
-            }
-            Event::GatewayReconnect => log::info!("Discord gateway requested reconnect"),
-            Event::GatewayHeartbeatAck => log::debug!("Received GatewayHeartbeatAck"),
-            Event::InteractionCreate(i) => {
-                log::info!("Received interaction id={} kind={:?}", i.id, i.kind);
-            }
-            Event::MessageCreate(m) => {
-                log::debug!(
-                    "MessageCreate channel={} guild={:?} author={}",
-                    m.channel_id,
-                    m.guild_id,
-                    m.author.id
-                );
             }
             _ => {}
         }
