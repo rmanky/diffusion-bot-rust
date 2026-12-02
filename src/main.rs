@@ -20,6 +20,7 @@ mod utils;
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     dotenv().ok();
     env_logger::init();
+    log::info!("Starting diffusion-bot-rust...");
 
     let token = env::var("DISCORD_TOKEN")?;
 
@@ -83,6 +84,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .await?
         .id;
 
+    log::info!("Authenticated as bot user {bot_user_id} (app {application_id})");
+
     let command_data = Arc::new(CommandDelegateData {
         reqwest_client: reqwest::Client::new(),
         twilight_client,
@@ -97,6 +100,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .set_global_commands(&command_data.command_definitions())
         .await?;
 
+    log::info!("Registered global slash commands; connecting to Discord gateway...");
+
     let cache = DefaultInMemoryCache::builder()
         .message_cache_size(10)
         .build();
@@ -110,6 +115,19 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
         };
 
+        match &event {
+            Event::Ready(ready) => {
+                log::info!("Discord gateway ready (session {})", ready.session_id);
+            }
+            Event::Resumed => log::info!("Discord gateway resumed"),
+            Event::GatewayClose(frame) => log::warn!("Discord gateway closed: {frame:?}"),
+            Event::GatewayInvalidateSession(resumable) => {
+                log::warn!("Discord gateway invalidated session (resumable={resumable})");
+            }
+            Event::GatewayReconnect => log::info!("Discord gateway requested reconnect"),
+            _ => {}
+        }
+
         cache.update(&event);
 
         tokio::spawn(handle_event(
@@ -118,6 +136,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             Arc::clone(&command_data),
         ));
     }
+
+    log::error!("Discord gateway event stream ended");
 
     Ok(())
 }
