@@ -35,6 +35,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             let presence =
                 UpdatePresence::new(vec![activity], false, None, Status::Online).unwrap();
 
+            log::debug!("Queueing presence update: {:?}", presence.d.status);
             if let Err(e) = sender.command(&presence) {
                 log::error!("Failed to send presence update: {}", e);
             }
@@ -117,7 +118,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
         match &event {
             Event::Ready(ready) => {
-                log::info!("Discord gateway ready (session {})", ready.session_id);
+                log::info!(
+                    "Discord gateway ready (user={} id={} guilds={} session={})",
+                    ready.user.name,
+                    ready.user.id,
+                    ready.guilds.len(),
+                    ready.session_id
+                );
             }
             Event::Resumed => log::info!("Discord gateway resumed"),
             Event::GatewayClose(frame) => log::warn!("Discord gateway closed: {frame:?}"),
@@ -125,6 +132,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 log::warn!("Discord gateway invalidated session (resumable={resumable})");
             }
             Event::GatewayReconnect => log::info!("Discord gateway requested reconnect"),
+            Event::GatewayHeartbeatAck => log::debug!("Received GatewayHeartbeatAck"),
+            Event::InteractionCreate(i) => {
+                log::info!("Received interaction id={} kind={:?}", i.id, i.kind);
+            }
             _ => {}
         }
 

@@ -6,7 +6,7 @@ kill_timeout = 5
 processes = []
 
 [env]
-RUST_LOG = "diffusion_bot_rust=info,twilight_gateway=info,error"
+RUST_LOG = "diffusion_bot_rust=debug,twilight_gateway=debug,twilight_http=info,error"
 
 [experimental]
 # required because we can't infer your binary's name
