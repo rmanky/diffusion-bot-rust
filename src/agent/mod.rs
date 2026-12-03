@@ -110,10 +110,9 @@ impl AgentRuntime {
 
         match outcome {
             Ok((mut session, result)) => {
-                match send_discord_reply(
+                match send_discord_message(
                     services.twilight_client,
                     channel_id,
-                    message.id,
                     &result.text,
                     result.attachments,
                 )
@@ -143,7 +142,6 @@ impl AgentRuntime {
                 let _ = services
                     .twilight_client
                     .create_message(channel_id)
-                    .reply(message.id)
                     .content(&err_text)
                     .await;
             }
@@ -472,10 +470,9 @@ async fn run_typing_loop(twilight_client: &TwilightClient, channel_id: Id<Channe
     }
 }
 
-async fn send_discord_reply(
+async fn send_discord_message(
     twilight_client: &TwilightClient,
     channel_id: Id<ChannelMarker>,
-    reply_to: Id<MessageMarker>,
     text: &str,
     attachments: Vec<OutgoingAttachment>,
 ) -> Result<Option<Id<MessageMarker>>> {
@@ -493,7 +490,6 @@ async fn send_discord_reply(
     if chunks.is_empty() {
         let sent = twilight_client
             .create_message(channel_id)
-            .reply(reply_to)
             .attachments(&http_attachments)
             .await?
             .model()
@@ -504,11 +500,8 @@ async fn send_discord_reply(
     let mut last_id = None;
     for (idx, chunk) in chunks.iter().enumerate() {
         let mut req = twilight_client.create_message(channel_id).content(chunk);
-        if idx == 0 {
-            req = req.reply(reply_to);
-            if !http_attachments.is_empty() {
-                req = req.attachments(&http_attachments);
-            }
+        if idx == 0 && !http_attachments.is_empty() {
+            req = req.attachments(&http_attachments);
         }
         let sent = req.await?.model().await?;
         last_id = Some(sent.id);
