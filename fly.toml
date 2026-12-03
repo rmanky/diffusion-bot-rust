@@ -1,12 +1,18 @@
 # fly.toml file generated for diffusion-bot-rust on 2022-12-10T12:45:53-08:00
 
 app = "diffusion-bot-rust"
+primary_region = "ord"
 kill_signal = "SIGINT"
 kill_timeout = 5
 processes = []
 
 [env]
 RUST_LOG = "diffusion_bot_rust=info,error"
+AGENT_DATA_DIR = "/data/agent"
+
+[mounts]
+source = "agent_data"
+destination = "/data"
 
 [experimental]
 # required because we can't infer your binary's name

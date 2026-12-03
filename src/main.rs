@@ -1,3 +1,4 @@
+use crate::agent::{AgentRuntime, AgentServices};
 use crate::commands::CommandDelegateData;
 use activity::get_random_activity;
 use commands::CommandDelegate;
@@ -15,6 +16,7 @@ use twilight_model::{
 };
 
 mod activity;
+mod agent;
 mod commands;
 mod solana;
 mod utils;
@@ -27,7 +29,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let token = env::var("DISCORD_TOKEN")?;
 
-    let intents = Intents::GUILDS | Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES;
+    let intents = Intents::GUILDS
+        | Intents::GUILD_MESSAGES
+        | Intents::DIRECT_MESSAGES
+        | Intents::MESSAGE_CONTENT;
 
     let initial_presence =
         UpdatePresencePayload::new(vec![get_random_activity()], false, None, Status::Online)
@@ -93,11 +98,15 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .await?
         .id;
 
+    let reqwest_client = reqwest::Client::new();
+    let agent = Arc::new(AgentRuntime::from_env(reqwest_client.clone())?);
+
     let command_data = Arc::new(CommandDelegateData {
-        reqwest_client: reqwest::Client::new(),
+        reqwest_client,
         twilight_client,
         solana_client,
         wallet_deriver,
+        agent,
         bot_user_id,
     });
 
@@ -151,8 +160,24 @@ async fn handle_event(
     application_id: Id<ApplicationMarker>,
     command_data: Arc<CommandDelegateData>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if let Event::InteractionCreate(i) = event {
-        command_data.handle_interaction(i.0, application_id).await;
+    match event {
+        Event::InteractionCreate(i) => {
+            command_data.handle_interaction(i.0, application_id).await;
+        }
+        Event::MessageCreate(m) => {
+            let services = AgentServices {
+                reqwest_client: &command_data.reqwest_client,
+                twilight_client: &command_data.twilight_client,
+                solana_client: command_data.solana_client.as_ref(),
+                wallet_deriver: command_data.wallet_deriver.as_ref(),
+                bot_user_id: command_data.bot_user_id,
+            };
+            command_data
+                .agent
+                .handle_message_event(&m.0, &services)
+                .await;
+        }
+        _ => {}
     }
 
     Ok(())

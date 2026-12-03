@@ -137,3 +137,64 @@ pub async fn generate_image<'a>(
             message: format!("Base64 Decode Error: {e}"),
         })
 }
+
+pub async fn search_web<'a>(
+    client: &Client,
+    query: &str,
+    keys: &[GoogleApiKey<'a>],
+) -> Result<(String, Vec<String>), GoogleAiError> {
+    let url =
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+    let body = json!({
+        "contents": [{ "parts": [{ "text": query }] }],
+        "tools": [{ "google_search": {} }]
+    });
+
+    let response = post(client, url, &body, keys).await?;
+    let value: Value = serde_json::from_str(&response.text).map_err(|e| GoogleAiError {
+        message: format!(
+            "JSON Parse Error with tier {} {}: \nResponse: {}",
+            response.tier_used, e, response.text
+        ),
+    })?;
+
+    if let Some(reason) = value
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+    {
+        return Err(GoogleAiError {
+            message: format!("Request blocked by safety filter: {reason}"),
+        });
+    }
+
+    let text = value["candidates"]
+        .as_array()
+        .and_then(|candidates| candidates.first())
+        .and_then(|c| c["content"]["parts"].as_array())
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    let mut sources = Vec::new();
+    if let Some(chunks) = value
+        .pointer("/candidates/0/groundingMetadata/groundingChunks")
+        .and_then(Value::as_array)
+    {
+        for chunk in chunks {
+            if let Some(uri) = chunk.pointer("/web/uri").and_then(Value::as_str) {
+                let title = chunk
+                    .pointer("/web/title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(uri);
+                sources.push(format!("{title}: {uri}"));
+            }
+        }
+    }
+
+    Ok((text, sources))
+}

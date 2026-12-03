@@ -7,6 +7,7 @@ use jiff::civil::Date;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Deserialize;
+use twilight_http::Client as TwilightClient;
 use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::channel::Message;
 use twilight_model::http::attachment::Attachment;
@@ -137,7 +138,7 @@ fn load_cached_history() -> Result<(CachedHistory, Id<MessageMarker>)> {
 }
 
 async fn get_all_messages(
-    data: &CommandHandlerData<'_>,
+    twilight_client: &TwilightClient,
     anchor_message_id: Id<MessageMarker>,
 ) -> Result<Vec<Message>> {
     let mut score_messages = Vec::new();
@@ -145,8 +146,7 @@ async fn get_all_messages(
     let mut crawled = 0;
 
     loop {
-        let response = data
-            .twilight_client
+        let response = twilight_client
             .channel_messages(TARGET_CHANNEL_ID)
             .after(cursor)
             .limit(100)
@@ -357,14 +357,14 @@ fn filter_score_days(days: Vec<ScoreDay>, range: DateRange) -> Result<Vec<ScoreD
     Ok(filtered)
 }
 
-async fn build_stats(
-    data: &CommandHandlerData<'_>,
+pub async fn compute_stats(
+    twilight_client: &TwilightClient,
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(String, Vec<u8>)> {
     let range = DateRange::parse(from, to)?;
     let (history, anchor_id) = load_cached_history()?;
-    let messages = get_all_messages(data, anchor_id).await?;
+    let messages = get_all_messages(twilight_client, anchor_id).await?;
     let days = filter_score_days(assemble_score_days(history, &messages), range)?;
     let description = leaderboard_description(&calculate_leaderboard(&days));
     let png =
@@ -408,8 +408,8 @@ impl CommandHandler for StatsCommand {
             .await
             .ok();
 
-        let (description, png) = match build_stats(
-            &command_handler_data,
+        let (description, png) = match compute_stats(
+            command_handler_data.twilight_client,
             self.from.as_deref(),
             self.to.as_deref(),
         )

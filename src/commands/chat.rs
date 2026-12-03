@@ -1,28 +1,22 @@
-use anyhow::{Context, Result};
 use async_trait::async_trait;
 use log::error;
-use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use std::env;
-use std::time::{Duration, Instant};
-use twilight_http::client::InteractionClient;
 use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::channel::Attachment as ChannelAttachment;
+use twilight_model::http::attachment::Attachment as HttpAttachment;
 use twilight_model::http::interaction::{
     InteractionResponse, InteractionResponseData, InteractionResponseType,
 };
 use twilight_model::id::marker::InteractionMarker;
 use twilight_model::id::Id;
-use twilight_util::builder::embed::{
-    EmbedBuilder, EmbedFieldBuilder, EmbedFooterBuilder, ImageSource,
-};
+use twilight_util::builder::embed::{EmbedFieldBuilder, EmbedFooterBuilder, ImageSource};
 
+use crate::agent::{truncate_chars, AgentServices};
 use crate::utils::embed;
 
 use super::{CommandHandler, CommandHandlerData};
 
 #[derive(CommandModel, CreateCommand)]
-#[command(name = "chat", desc = "Chat with GPT 5.6 Luna")]
+#[command(name = "chat", desc = "Chat with DeepSeek V4.1 Flash (with tools)")]
 pub struct ChatCommand {
     /// Prompt to send to the model.
     prompt: String,
@@ -30,207 +24,8 @@ pub struct ChatCommand {
     image: Option<ChannelAttachment>,
 }
 
-const API_URL: &str = "https://api.replicate.com/v1/models/openai/gpt-5.6-luna/predictions";
 const MAX_EMBED_LEN: usize = 4096;
 const MAX_ERROR_LEN: usize = 1000;
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const POLL_TIMEOUT: Duration = Duration::from_secs(300);
-
-struct ChatContext<'a> {
-    prompt: &'a str,
-    image_url: Option<&'a str>,
-    interaction_client: &'a InteractionClient<'a>,
-    interaction_token: &'a str,
-    reqwest_client: &'a Client,
-}
-
-impl<'a> ChatContext<'a> {
-    fn prompt_embed(&self) -> EmbedBuilder {
-        let builder = embed::prompt(self.prompt);
-        match self.image_url.and_then(|url| ImageSource::url(url).ok()) {
-            Some(source) => builder.image(source),
-            None => builder,
-        }
-    }
-
-    async fn update_embeds(&self, prediction_id: &str, status_embed: EmbedBuilder) {
-        self.interaction_client
-            .update_response(self.interaction_token)
-            .embeds(Some(&[
-                self.prompt_embed()
-                    .footer(EmbedFooterBuilder::new(prediction_id))
-                    .build(),
-                status_embed
-                    .footer(EmbedFooterBuilder::new(prediction_id))
-                    .build(),
-            ]))
-            .await
-            .ok();
-    }
-
-    async fn poll_output(
-        &self,
-        prediction_id: &str,
-        get_url: &str,
-        auth_header: &str,
-    ) -> Result<String> {
-        let start = Instant::now();
-        let mut last_status = String::new();
-
-        loop {
-            if start.elapsed() >= POLL_TIMEOUT {
-                anyhow::bail!("Prediction timed out waiting for output.");
-            }
-
-            tokio::time::sleep(POLL_INTERVAL).await;
-
-            let response = self
-                .reqwest_client
-                .get(get_url)
-                .header("Authorization", auth_header)
-                .send()
-                .await
-                .context("Failed to poll prediction status")?;
-
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .context("Failed to read poll response body")?;
-
-            if !status.is_success() {
-                anyhow::bail!(
-                    "Replicate poll error ({status}): {}",
-                    truncate_chars(&body, 500)
-                );
-            }
-
-            let prediction: ReplicatePrediction = serde_json::from_str(&body).with_context(|| {
-                format!(
-                    "Failed to parse poll response: {}",
-                    truncate_chars(&body, 500)
-                )
-            })?;
-
-            match prediction.status.as_str() {
-                "succeeded" => {
-                    return Ok(prediction
-                        .output
-                        .map(ReplicateOutput::into_string)
-                        .unwrap_or_default());
-                }
-                "failed" | "canceled" => {
-                    let detail = prediction
-                        .error
-                        .unwrap_or_else(|| "No error details returned.".to_string());
-                    anyhow::bail!("Prediction {}: {detail}", prediction.status);
-                }
-                "starting" | "processing" => {
-                    let partial = prediction
-                        .output
-                        .map(ReplicateOutput::into_string)
-                        .unwrap_or_default();
-
-                    if !partial.is_empty() {
-                        self.update_embeds(
-                            prediction_id,
-                            embed::pending("Processing...", &truncate_display(&partial)),
-                        )
-                        .await;
-                    } else if prediction.status != last_status {
-                        let title = if prediction.status == "starting" {
-                            "Starting..."
-                        } else {
-                            "Processing..."
-                        };
-                        self.update_embeds(prediction_id, embed::pending(title, ""))
-                            .await;
-                        last_status = prediction.status;
-                    }
-                }
-                other => {
-                    anyhow::bail!("Unexpected prediction status: {other}");
-                }
-            }
-        }
-    }
-
-    async fn run(&self) -> Result<()> {
-        let token = env::var("REPLICATE_TOKEN").context("REPLICATE_TOKEN is not set")?;
-        let auth_header = format!("Bearer {token}");
-
-        let response = self
-            .reqwest_client
-            .post(API_URL)
-            .header("Authorization", &auth_header)
-            .header("Prefer", "wait=60")
-            .json(&ReplicateRequest {
-                input: ReplicateInput {
-                    prompt: self.prompt,
-                    reasoning_effort: "medium",
-                    verbosity: "medium",
-                    image_input: self.image_url.into_iter().collect(),
-                },
-            })
-            .send()
-            .await
-            .context("Failed to submit request")?;
-
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .context("Failed to read submit response body")?;
-
-        if !status.is_success() {
-            anyhow::bail!(
-                "Replicate API error ({status}): {}",
-                truncate_chars(&body, 500)
-            );
-        }
-
-        let prediction: ReplicatePrediction = serde_json::from_str(&body).with_context(|| {
-            format!(
-                "Failed to parse submit response: {}",
-                truncate_chars(&body, 500)
-            )
-        })?;
-
-        let prediction_id = prediction.id;
-
-        let full_output = match prediction.status.as_str() {
-            "succeeded" => prediction
-                .output
-                .map(ReplicateOutput::into_string)
-                .unwrap_or_default(),
-            "failed" | "canceled" => {
-                let detail = prediction
-                    .error
-                    .unwrap_or_else(|| "No error details returned.".to_string());
-                anyhow::bail!("Prediction {}: {detail}", prediction.status);
-            }
-            _ => {
-                let urls = prediction
-                    .urls
-                    .context("Submit response missing polling URL")?;
-                self.update_embeds(&prediction_id, embed::pending("Processing...", ""))
-                    .await;
-                self.poll_output(&prediction_id, &urls.get, &auth_header)
-                    .await?
-            }
-        };
-
-        let final_embed = if full_output.is_empty() {
-            embed::failure("The model finished but generated no output.")
-        } else {
-            embed::success().description(truncate_display(&full_output))
-        };
-
-        self.update_embeds(&prediction_id, final_embed).await;
-
-        Ok(())
-    }
-}
 
 #[async_trait]
 impl CommandHandler for ChatCommand {
@@ -240,23 +35,17 @@ impl CommandHandler for ChatCommand {
         interaction_id: Id<InteractionMarker>,
         interaction_token: &'_ str,
     ) {
-        let ctx = ChatContext {
-            prompt: &self.prompt,
-            image_url: self.image.as_ref().map(|img| img.url.as_str()),
-            interaction_client: &command_handler_data.interaction_client,
-            interaction_token,
-            reqwest_client: &command_handler_data.reqwest_client,
-        };
+        let interaction_client = &command_handler_data.interaction_client;
 
-        ctx.interaction_client
+        interaction_client
             .create_response(
                 interaction_id,
                 interaction_token,
                 &(InteractionResponse {
                     kind: InteractionResponseType::ChannelMessageWithSource,
                     data: Some(InteractionResponseData {
-                        embeds: Some(vec![embed::pending("Chatting", "")
-                            .field(EmbedFieldBuilder::new("Prompt", ctx.prompt))
+                        embeds: Some(vec![embed::pending("Thinking...", "")
+                            .field(EmbedFieldBuilder::new("Prompt", &self.prompt))
                             .build()]),
                         ..Default::default()
                     }),
@@ -265,125 +54,118 @@ impl CommandHandler for ChatCommand {
             .await
             .ok();
 
-        if let Err(e) = ctx.run().await {
-            error!("Error executing 'chat' command: {e:#}");
-            let message = truncate_chars(&format!("{e:#}"), MAX_ERROR_LEN);
-            ctx.interaction_client
+        let prompt_embed = {
+            let builder = embed::prompt(&self.prompt);
+            match self
+                .image
+                .as_ref()
+                .and_then(|img| ImageSource::url(&img.url).ok())
+            {
+                Some(source) => builder.image(source),
+                None => builder,
+            }
+        };
+
+        let Some(channel_id) = command_handler_data.channel_id else {
+            interaction_client
                 .update_response(interaction_token)
                 .embeds(Some(&[
-                    ctx.prompt_embed().build(),
-                    embed::failure(message).build(),
+                    prompt_embed.build(),
+                    embed::failure("Could not determine channel ID.").build(),
                 ]))
                 .await
                 .ok();
-        }
-    }
-}
+            return;
+        };
 
-#[derive(Serialize)]
-struct ReplicateInput<'a> {
-    prompt: &'a str,
-    reasoning_effort: &'static str,
-    verbosity: &'static str,
-    image_input: Vec<&'a str>,
-}
+        let invoking_user_name = command_handler_data
+            .invoking_user
+            .as_ref()
+            .map(|u| u.name.as_str())
+            .unwrap_or("User");
+        let invoking_user_id = command_handler_data
+            .invoking_user
+            .as_ref()
+            .map(|u| u.id.get());
 
-#[derive(Serialize)]
-struct ReplicateRequest<'a> {
-    input: ReplicateInput<'a>,
-}
+        let services = AgentServices {
+            reqwest_client: &command_handler_data.reqwest_client,
+            twilight_client: command_handler_data.twilight_client,
+            solana_client: command_handler_data.solana_client.as_ref(),
+            wallet_deriver: command_handler_data.wallet_deriver.as_ref(),
+            bot_user_id: command_handler_data.bot_user_id,
+        };
 
-#[derive(Deserialize)]
-struct Urls {
-    get: String,
-}
+        match command_handler_data
+            .agent
+            .run_slash_chat(
+                channel_id,
+                invoking_user_name,
+                invoking_user_id,
+                &self.prompt,
+                self.image.as_ref(),
+                &services,
+            )
+            .await
+        {
+            Ok(result) => {
+                let mut footer_parts =
+                    vec![format!("Model: {}", command_handler_data.agent.model())];
+                if !result.tools_used.is_empty() {
+                    footer_parts.push(format!("Tools: {}", result.tools_used.join(", ")));
+                }
+                let footer_text = footer_parts.join(" | ");
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ReplicateOutput {
-    Text(String),
-    Chunks(Vec<String>),
-}
+                let http_attachments: Vec<HttpAttachment> = result
+                    .attachments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, att)| {
+                        HttpAttachment::from_bytes(att.filename, att.bytes, (i + 1) as u64)
+                    })
+                    .collect();
 
-impl ReplicateOutput {
-    fn into_string(self) -> String {
-        match self {
-            Self::Text(text) => text,
-            Self::Chunks(chunks) => chunks.concat(),
-        }
-    }
-}
+                let mut response_embed = if result.text.is_empty() && http_attachments.is_empty() {
+                    embed::failure("The model finished but generated no output.")
+                } else {
+                    let mut builder =
+                        embed::success().footer(EmbedFooterBuilder::new(&footer_text));
+                    if !result.text.is_empty() {
+                        builder = builder.description(truncate_chars(&result.text, MAX_EMBED_LEN));
+                    }
+                    if let Some(first_att) = http_attachments.first() {
+                        if let Ok(source) = ImageSource::attachment(&first_att.filename) {
+                            builder = builder.image(source);
+                        }
+                    }
+                    builder
+                };
 
-#[derive(Deserialize)]
-struct ReplicatePrediction {
-    id: String,
-    status: String,
-    urls: Option<Urls>,
-    output: Option<ReplicateOutput>,
-    error: Option<String>,
-}
+                if result.text.is_empty() && !http_attachments.is_empty() {
+                    response_embed = response_embed.description("Done!");
+                }
 
-fn truncate_display(s: &str) -> String {
-    truncate_chars(s, MAX_EMBED_LEN)
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() > max_chars {
-        let truncated: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{truncated}...")
-    } else {
-        s.to_owned()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_string_output_prediction() {
-        let json = r#"{
-            "id": "4qrz8mjsjsrzt0d26a2tcs982w",
-            "model": "openai/gpt-5.6-luna",
-            "version": "hidden",
-            "status": "succeeded",
-            "output": "Hello from Luna",
-            "urls": {
-                "get": "https://api.replicate.com/v1/predictions/4qrz8mjsjsrzt0d26a2tcs982w",
-                "cancel": "https://api.replicate.com/v1/predictions/4qrz8mjsjsrzt0d26a2tcs982w/cancel",
-                "web": "https://replicate.com/p/4qrz8mjsjsrzt0d26a2tcs982w"
+                let embeds = [prompt_embed.build(), response_embed.build()];
+                let mut req = interaction_client
+                    .update_response(interaction_token)
+                    .embeds(Some(&embeds));
+                if !http_attachments.is_empty() {
+                    req = req.attachments(&http_attachments);
+                }
+                req.await.ok();
             }
-        }"#;
-
-        let pred: ReplicatePrediction = serde_json::from_str(json).unwrap();
-        assert_eq!(pred.id, "4qrz8mjsjsrzt0d26a2tcs982w");
-        assert_eq!(pred.status, "succeeded");
-        assert_eq!(
-            pred.urls.unwrap().get,
-            "https://api.replicate.com/v1/predictions/4qrz8mjsjsrzt0d26a2tcs982w"
-        );
-        assert_eq!(pred.output.unwrap().into_string(), "Hello from Luna");
-    }
-
-    #[test]
-    fn parses_chunk_array_output_prediction() {
-        let json = r#"{
-            "id": "abc123",
-            "status": "succeeded",
-            "output": ["Hello", ", ", "world!"],
-            "urls": {
-                "get": "https://api.replicate.com/v1/predictions/abc123"
+            Err(e) => {
+                error!("Error executing 'chat' command: {e:#}");
+                let message = truncate_chars(&format!("{e:#}"), MAX_ERROR_LEN);
+                interaction_client
+                    .update_response(interaction_token)
+                    .embeds(Some(&[
+                        prompt_embed.build(),
+                        embed::failure(message).build(),
+                    ]))
+                    .await
+                    .ok();
             }
-        }"#;
-
-        let pred: ReplicatePrediction = serde_json::from_str(json).unwrap();
-        assert_eq!(pred.output.unwrap().into_string(), "Hello, world!");
-    }
-
-    #[test]
-    fn truncates_by_character_count() {
-        assert_eq!(truncate_chars("hello", 5), "hello");
-        assert_eq!(truncate_chars("hello world", 8), "hello...");
-        assert_eq!(truncate_chars("🎉🎉🎉🎉🎉", 4), "🎉...");
+        }
     }
 }

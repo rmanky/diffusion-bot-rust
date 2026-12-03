@@ -172,7 +172,7 @@ fn get_avatar_url(user_id: u64, avatar: Option<ImageHash>) -> String {
     }
 }
 
-fn format_balance(raw_amount: u64) -> String {
+pub fn format_balance(raw_amount: u64) -> String {
     let whole = raw_amount / 1_000_000_000;
     let frac = raw_amount % 1_000_000_000;
 

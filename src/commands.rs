@@ -9,27 +9,29 @@ use twilight_model::{
         interaction::{Interaction, InteractionData},
     },
     id::{
-        marker::{ApplicationMarker, InteractionMarker},
+        marker::{ApplicationMarker, ChannelMarker, InteractionMarker},
         Id,
     },
     user::User,
 };
 
+use crate::agent::AgentRuntime;
 use crate::solana::client::SolanaClient;
 use crate::solana::storage::WalletDeriver;
 
 use self::{
     balance::BalanceCommand, chat::ChatCommand, dream::DreamCommand, info::InfoCommand,
-    nano::NanoCommand, send::SendCommand, stats::StatsCommand,
+    nano::NanoCommand, reset::ResetCommand, send::SendCommand, stats::StatsCommand,
 };
 
-mod balance;
+pub mod balance;
 mod chat;
 mod dream;
 mod info;
 mod nano;
+mod reset;
 mod send;
-mod stats;
+pub mod stats;
 mod stats_grid;
 
 pub struct CommandHandlerData<'a> {
@@ -37,8 +39,10 @@ pub struct CommandHandlerData<'a> {
     pub interaction_client: InteractionClient<'a>,
     pub twilight_client: &'a TwilightClient,
     pub invoking_user: Option<User>,
+    pub channel_id: Option<Id<ChannelMarker>>,
     pub solana_client: Option<Arc<SolanaClient>>,
     pub wallet_deriver: Option<Arc<WalletDeriver>>,
+    pub agent: Arc<AgentRuntime>,
     pub bot_user_id: u64,
 }
 
@@ -57,6 +61,7 @@ pub struct CommandDelegateData {
     pub twilight_client: TwilightClient,
     pub solana_client: Option<Arc<SolanaClient>>,
     pub wallet_deriver: Option<Arc<WalletDeriver>>,
+    pub agent: Arc<AgentRuntime>,
     pub bot_user_id: u64,
 }
 
@@ -77,6 +82,7 @@ impl CommandDelegate for CommandDelegateData {
             DreamCommand::create_command(),
             InfoCommand::create_command(),
             ChatCommand::create_command(),
+            ResetCommand::create_command(),
             NanoCommand::create_command(),
             StatsCommand::create_command(),
             BalanceCommand::create_command(),
@@ -94,13 +100,21 @@ impl CommandDelegate for CommandDelegateData {
         if let Some(InteractionData::ApplicationCommand(command_data)) = interaction.data {
             let command_name = command_data.name.clone();
 
+            let invoking_user = interaction
+                .member
+                .as_ref()
+                .and_then(|m| m.user.clone())
+                .or_else(|| interaction.user.clone());
+
             let command_handler_data = CommandHandlerData {
                 interaction_client: self.twilight_client.interaction(application_id),
                 reqwest_client: self.reqwest_client.to_owned(),
                 twilight_client: &self.twilight_client,
-                invoking_user: interaction.member.as_ref().and_then(|m| m.user.clone()),
+                invoking_user,
+                channel_id: interaction.channel.as_ref().map(|c| c.id),
                 solana_client: self.solana_client.clone(),
                 wallet_deriver: self.wallet_deriver.clone(),
+                agent: Arc::clone(&self.agent),
                 bot_user_id: self.bot_user_id,
             };
 
@@ -136,6 +150,9 @@ impl CommandDelegate for CommandDelegateData {
                 }
                 "chat" => {
                     dispatch!(ChatCommand);
+                }
+                "reset" => {
+                    dispatch!(ResetCommand);
                 }
                 "nano" => {
                     dispatch!(NanoCommand);
