@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use log::error;
+use twilight_http::client::InteractionClient;
 use twilight_interactions::command::{CommandModel, CreateCommand};
 use twilight_model::channel::Attachment as ChannelAttachment;
 use twilight_model::http::attachment::Attachment as HttpAttachment;
@@ -8,12 +9,39 @@ use twilight_model::http::interaction::{
 };
 use twilight_model::id::marker::InteractionMarker;
 use twilight_model::id::Id;
-use twilight_util::builder::embed::{EmbedFieldBuilder, EmbedFooterBuilder, ImageSource};
+use twilight_util::builder::embed::{
+    EmbedBuilder, EmbedFieldBuilder, EmbedFooterBuilder, ImageSource,
+};
 
-use crate::agent::{truncate_chars, AgentServices};
+use crate::agent::{truncate_chars, AgentServices, StatusOutput};
 use crate::utils::embed;
 
 use super::{CommandHandler, CommandHandlerData};
+
+struct InteractionStatusOutput<'a> {
+    interaction_client: &'a InteractionClient<'a>,
+    interaction_token: &'a str,
+    prompt_embed: EmbedBuilder,
+}
+
+#[async_trait]
+impl StatusOutput for InteractionStatusOutput<'_> {
+    async fn update(&mut self, rendered: &str) {
+        let embeds = [
+            self.prompt_embed.clone().build(),
+            embed::pending(
+                "Working...",
+                truncate_chars(rendered, MAX_EMBED_LEN).as_str(),
+            )
+            .build(),
+        ];
+        let _ = self
+            .interaction_client
+            .update_response(self.interaction_token)
+            .embeds(Some(&embeds))
+            .await;
+    }
+}
 
 #[derive(CommandModel, CreateCommand)]
 #[command(name = "chat", desc = "Chat with DeepSeek V4.1 Flash (with tools)")]
@@ -96,6 +124,12 @@ impl CommandHandler for ChatCommand {
             bot_user_id: command_handler_data.bot_user_id,
         };
 
+        let mut status_out = InteractionStatusOutput {
+            interaction_client,
+            interaction_token,
+            prompt_embed: prompt_embed.clone(),
+        };
+
         match command_handler_data
             .agent
             .run_slash_chat(
@@ -105,6 +139,7 @@ impl CommandHandler for ChatCommand {
                 &self.prompt,
                 self.image.as_ref(),
                 &services,
+                &mut status_out,
             )
             .await
         {

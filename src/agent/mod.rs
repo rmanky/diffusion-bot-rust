@@ -3,11 +3,13 @@ pub mod session;
 pub mod tools;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use jiff::Timestamp;
 use reqwest::Client as ReqwestClient;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use twilight_http::Client as TwilightClient;
 use twilight_model::channel::{Attachment as ChannelAttachment, Message};
@@ -18,7 +20,7 @@ use twilight_model::id::Id;
 use crate::solana::client::SolanaClient;
 use crate::solana::storage::WalletDeriver;
 
-use self::client::{ChatMessage, OpenCodeClient};
+use self::client::{ChatMessage, OpenCodeClient, StreamDelta, StreamHandler};
 use self::session::{ChannelSession, SessionStore, MAX_STORED_MESSAGES};
 use self::tools::{
     execute_tool, format_message_line, ingest_attachments, tool_definitions, OutgoingAttachment,
@@ -31,6 +33,8 @@ const DELTA_CONTEXT_LIMIT: u16 = 30;
 const MAX_INLINE_IMAGES: usize = 4;
 const STALE_CHANNEL_SECS: i64 = 24 * 60 * 60;
 const DISCORD_CHUNK_LIMIT: usize = 1950;
+const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(1200);
+const TOOL_EDIT_INTERVAL: Duration = Duration::from_millis(400);
 
 pub struct AgentRuntime {
     client: OpenCodeClient,
@@ -50,6 +54,148 @@ pub struct AgentServices<'a> {
     pub solana_client: Option<&'a Arc<SolanaClient>>,
     pub wallet_deriver: Option<&'a Arc<WalletDeriver>>,
     pub bot_user_id: u64,
+}
+
+#[async_trait]
+pub trait StatusOutput: Send {
+    async fn update(&mut self, rendered: &str);
+}
+
+#[derive(Default)]
+struct StatusState {
+    completed_tools: Vec<String>,
+    active_tool: Option<String>,
+    current_thought: String,
+    draft_text: String,
+}
+
+impl StatusState {
+    fn start_round(&mut self) {
+        self.current_thought.clear();
+        self.draft_text.clear();
+        self.active_tool = None;
+    }
+
+    fn render(&self) -> String {
+        let draft = self.draft_text.trim();
+        if !draft.is_empty() && self.active_tool.is_none() {
+            let mut out = truncate_chars(draft, 1750);
+            if !self.completed_tools.is_empty() {
+                let summary = self
+                    .completed_tools
+                    .iter()
+                    .map(|t| format!("✓ {t}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                out.push_str(&format!("\n\n-# {summary}"));
+            }
+            return out;
+        }
+
+        let mut lines = Vec::new();
+        let recent_start = self.completed_tools.len().saturating_sub(4);
+        for tool in &self.completed_tools[recent_start..] {
+            lines.push(format!("-# ✓ {tool}"));
+        }
+        if let Some(active) = &self.active_tool {
+            lines.push(format!("-# ⏳ {active}..."));
+        }
+        let thought = tail_thought(&self.current_thought, 180);
+        if !thought.is_empty() {
+            lines.push(format!("-# 💭 *{thought}*"));
+        }
+        if lines.is_empty() {
+            "-# Thinking...".to_string()
+        } else {
+            lines.join("\n")
+        }
+    }
+}
+
+struct LiveProgress<'a> {
+    state: StatusState,
+    output: &'a mut dyn StatusOutput,
+    last_edit: Instant,
+    last_rendered: String,
+}
+
+impl<'a> LiveProgress<'a> {
+    fn new(output: &'a mut dyn StatusOutput) -> Self {
+        Self {
+            state: StatusState::default(),
+            output,
+            // Allow the first meaningful update to flush immediately.
+            last_edit: Instant::now() - STREAM_EDIT_INTERVAL,
+            last_rendered: String::new(),
+        }
+    }
+
+    async fn flush_if_due(&mut self, min_interval: Duration) {
+        if self.last_edit.elapsed() < min_interval {
+            return;
+        }
+        let rendered = self.state.render();
+        if rendered == self.last_rendered {
+            return;
+        }
+        self.output.update(&rendered).await;
+        self.last_rendered = rendered;
+        self.last_edit = Instant::now();
+    }
+
+    async fn on_tool_start(&mut self, label: String) {
+        self.state.active_tool = Some(label);
+        self.flush_if_due(TOOL_EDIT_INTERVAL).await;
+    }
+
+    async fn on_tool_finish(&mut self, label: String) {
+        self.state.active_tool = None;
+        self.state.completed_tools.push(label);
+        self.flush_if_due(TOOL_EDIT_INTERVAL).await;
+    }
+}
+
+#[async_trait]
+impl StreamHandler for LiveProgress<'_> {
+    async fn on_delta(&mut self, delta: StreamDelta) {
+        match delta {
+            StreamDelta::Reasoning(chunk) => {
+                self.state.current_thought.push_str(&chunk);
+                self.flush_if_due(STREAM_EDIT_INTERVAL).await;
+            }
+            StreamDelta::Content(chunk) => {
+                self.state.draft_text.push_str(&chunk);
+                self.flush_if_due(STREAM_EDIT_INTERVAL).await;
+            }
+            StreamDelta::ToolCallStarted { name } => {
+                self.state.active_tool = Some(name);
+                self.flush_if_due(TOOL_EDIT_INTERVAL).await;
+            }
+        }
+    }
+}
+
+struct MessageStatusOutput<'a> {
+    twilight_client: &'a TwilightClient,
+    channel_id: Id<ChannelMarker>,
+    message_id: Option<Id<MessageMarker>>,
+}
+
+#[async_trait]
+impl StatusOutput for MessageStatusOutput<'_> {
+    async fn update(&mut self, rendered: &str) {
+        let Some(msg_id) = self.message_id else {
+            return;
+        };
+        if let Err(err) = self
+            .twilight_client
+            .update_message(self.channel_id, msg_id)
+            .content(Some(rendered))
+            .await
+        {
+            log::debug!("Failed to update live status message: {err}");
+        }
+    }
 }
 
 impl AgentRuntime {
@@ -103,16 +249,35 @@ impl AgentRuntime {
         let lock = self.channel_lock(channel_id.get()).await;
         let _guard = lock.lock().await;
 
-        let outcome = tokio::select! {
-            res = self.process_discord_message(message, services) => res,
-            _ = run_typing_loop(services.twilight_client, channel_id) => unreachable!(),
+        let status_msg_id = match services
+            .twilight_client
+            .create_message(channel_id)
+            .content("-# Thinking...")
+            .await
+        {
+            Ok(resp) => resp.model().await.ok().map(|m| m.id),
+            Err(err) => {
+                log::warn!("Failed to send initial status message: {err}");
+                None
+            }
         };
+
+        let mut status_out = MessageStatusOutput {
+            twilight_client: services.twilight_client,
+            channel_id,
+            message_id: status_msg_id,
+        };
+
+        let outcome = self
+            .process_discord_message(message, services, &mut status_out)
+            .await;
 
         match outcome {
             Ok((mut session, result)) => {
-                match send_discord_message(
+                match finalize_discord_message(
                     services.twilight_client,
                     channel_id,
+                    status_msg_id,
                     &result.text,
                     result.attachments,
                 )
@@ -139,15 +304,24 @@ impl AgentRuntime {
                     "Sorry, I hit an error: `{}`",
                     truncate_chars(&format!("{err:#}"), 400)
                 );
-                let _ = services
-                    .twilight_client
-                    .create_message(channel_id)
-                    .content(&err_text)
-                    .await;
+                if let Some(msg_id) = status_msg_id {
+                    let _ = services
+                        .twilight_client
+                        .update_message(channel_id, msg_id)
+                        .content(Some(&err_text))
+                        .await;
+                } else {
+                    let _ = services
+                        .twilight_client
+                        .create_message(channel_id)
+                        .content(&err_text)
+                        .await;
+                }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_slash_chat(
         &self,
         channel_id: Id<ChannelMarker>,
@@ -156,6 +330,7 @@ impl AgentRuntime {
         prompt: &str,
         image: Option<&ChannelAttachment>,
         services: &AgentServices<'_>,
+        status_out: &mut dyn StatusOutput,
     ) -> Result<AgentTurnResult> {
         let lock = self.channel_lock(channel_id.get()).await;
         let _guard = lock.lock().await;
@@ -185,6 +360,7 @@ impl AgentRuntime {
                 None,
                 invoking_user_id,
                 services,
+                status_out,
             )
             .await?;
 
@@ -210,6 +386,7 @@ impl AgentRuntime {
         &self,
         trigger: &Message,
         services: &AgentServices<'_>,
+        status_out: &mut dyn StatusOutput,
     ) -> Result<(ChannelSession, AgentTurnResult)> {
         let channel_id = trigger.channel_id;
         let mut session =
@@ -305,6 +482,7 @@ impl AgentRuntime {
                 Some(trigger.id),
                 Some(trigger.author.id.get()),
                 services,
+                status_out,
             )
             .await?;
 
@@ -359,6 +537,7 @@ impl AgentRuntime {
         (heading, msgs)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn_loop(
         &self,
         session: &mut ChannelSession,
@@ -367,6 +546,7 @@ impl AgentRuntime {
         trigger_message_id: Option<Id<MessageMarker>>,
         invoking_user_id: Option<u64>,
         services: &AgentServices<'_>,
+        status_out: &mut dyn StatusOutput,
     ) -> Result<AgentTurnResult> {
         let tools = tool_definitions();
         let mut tool_ctx = ToolContext {
@@ -389,12 +569,19 @@ impl AgentRuntime {
 
         let mut persisted_turn = vec![user_msg.compacted_for_storage()];
         let mut tools_used = Vec::new();
+        let mut progress = LiveProgress::new(status_out);
         let mut final_reply = None;
 
         for round in 0..MAX_TOOL_ROUNDS {
+            progress.state.start_round();
             let reply = self
                 .client
-                .chat_completion(&session.session_id, &live_messages, &tools)
+                .chat_completion_streaming(
+                    &session.session_id,
+                    &live_messages,
+                    &tools,
+                    &mut progress,
+                )
                 .await?;
 
             let calls = reply.tool_calls.clone().unwrap_or_default();
@@ -415,9 +602,14 @@ impl AgentRuntime {
 
             for call in calls {
                 let tool_name = call.function.name.clone();
+                let label = format_tool_label(&tool_name, &call.function.arguments);
                 tools_used.push(tool_name.clone());
+
+                progress.on_tool_start(label.clone()).await;
                 let output =
                     execute_tool(&mut tool_ctx, &tool_name, &call.function.arguments).await;
+                progress.on_tool_finish(label).await;
+
                 let tool_msg = ChatMessage::tool_result(call.id, tool_name, output);
                 live_messages.push(tool_msg.clone());
                 persisted_turn.push(tool_msg);
@@ -428,8 +620,14 @@ impl AgentRuntime {
         let final_reply = match final_reply {
             Some(reply) => reply,
             None => {
+                progress.state.start_round();
                 self.client
-                    .chat_completion(&session.session_id, &live_messages, &[])
+                    .chat_completion_streaming(
+                        &session.session_id,
+                        &live_messages,
+                        &[],
+                        &mut progress,
+                    )
                     .await?
             }
         };
@@ -463,16 +661,10 @@ Guidelines:\n\
     )
 }
 
-async fn run_typing_loop(twilight_client: &TwilightClient, channel_id: Id<ChannelMarker>) {
-    loop {
-        let _ = twilight_client.create_typing_trigger(channel_id).await;
-        tokio::time::sleep(Duration::from_secs(8)).await;
-    }
-}
-
-async fn send_discord_message(
+async fn finalize_discord_message(
     twilight_client: &TwilightClient,
     channel_id: Id<ChannelMarker>,
+    status_msg_id: Option<Id<MessageMarker>>,
     text: &str,
     attachments: Vec<OutgoingAttachment>,
 ) -> Result<Option<Id<MessageMarker>>> {
@@ -488,26 +680,91 @@ async fn send_discord_message(
     }
 
     if chunks.is_empty() {
-        let sent = twilight_client
-            .create_message(channel_id)
-            .attachments(&http_attachments)
-            .await?
-            .model()
-            .await?;
-        return Ok(Some(sent.id));
+        let sent_id = if let Some(msg_id) = status_msg_id {
+            twilight_client
+                .update_message(channel_id, msg_id)
+                .content(Some(""))
+                .attachments(&http_attachments)
+                .await?
+                .model()
+                .await?
+                .id
+        } else {
+            twilight_client
+                .create_message(channel_id)
+                .attachments(&http_attachments)
+                .await?
+                .model()
+                .await?
+                .id
+        };
+        return Ok(Some(sent_id));
     }
 
     let mut last_id = None;
     for (idx, chunk) in chunks.iter().enumerate() {
-        let mut req = twilight_client.create_message(channel_id).content(chunk);
-        if idx == 0 && !http_attachments.is_empty() {
-            req = req.attachments(&http_attachments);
-        }
-        let sent = req.await?.model().await?;
-        last_id = Some(sent.id);
+        let sent_id = if idx == 0 {
+            if let Some(msg_id) = status_msg_id {
+                let mut req = twilight_client
+                    .update_message(channel_id, msg_id)
+                    .content(Some(chunk));
+                if !http_attachments.is_empty() {
+                    req = req.attachments(&http_attachments);
+                }
+                req.await?.model().await?.id
+            } else {
+                let mut req = twilight_client.create_message(channel_id).content(chunk);
+                if !http_attachments.is_empty() {
+                    req = req.attachments(&http_attachments);
+                }
+                req.await?.model().await?.id
+            }
+        } else {
+            twilight_client
+                .create_message(channel_id)
+                .content(chunk)
+                .await?
+                .model()
+                .await?
+                .id
+        };
+        last_id = Some(sent_id);
     }
 
     Ok(last_id)
+}
+
+fn format_tool_label(name: &str, raw_args: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(raw_args).ok();
+    let detail = parsed.as_ref().and_then(|v| {
+        ["prompt", "query", "url", "emoji", "scope"]
+            .iter()
+            .find_map(|key| v.get(*key).and_then(Value::as_str))
+            .map(|s| truncate_chars(s.trim(), 50))
+    });
+    match detail {
+        Some(d) if !d.is_empty() => format!("{name}(\"{d}\")"),
+        _ => name.to_string(),
+    }
+}
+
+fn tail_thought(thought: &str, max_chars: usize) -> String {
+    let collapsed = thought
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['*', '`', '\n', '\r'], "");
+    let char_count = collapsed.chars().count();
+    if char_count <= max_chars {
+        return collapsed;
+    }
+    let skip = char_count - max_chars.saturating_sub(3);
+    let tail: String = collapsed.chars().skip(skip).collect();
+    let clean_tail = tail
+        .find(' ')
+        .map(|idx| tail[idx + 1..].trim_start())
+        .unwrap_or(tail.as_str());
+    format!("...{clean_tail}")
 }
 
 fn strip_bot_mention(content: &str, bot_user_id: u64) -> String {
@@ -605,5 +862,26 @@ mod tests {
         assert_eq!(truncate_chars("hello", 5), "hello");
         assert_eq!(truncate_chars("hello world", 8), "hello...");
         assert_eq!(truncate_chars("🎉🎉🎉🎉🎉", 4), "🎉...");
+    }
+
+    #[test]
+    fn formats_tool_labels_and_status_display() {
+        assert_eq!(
+            format_tool_label("web_search", r#"{"query":"seattle weather"}"#),
+            "web_search(\"seattle weather\")"
+        );
+        assert_eq!(format_tool_label("wordle_stats", "{}"), "wordle_stats");
+
+        let mut state = StatusState::default();
+        assert_eq!(state.render(), "-# Thinking...");
+        state
+            .completed_tools
+            .push("web_search(\"news\")".to_string());
+        state.active_tool = Some("generate_image(\"cat\")".to_string());
+        state.current_thought = "Checking *results* and drawing a cat.".to_string();
+        let rendered = state.render();
+        assert!(rendered.contains("-# ✓ web_search(\"news\")"));
+        assert!(rendered.contains("-# ⏳ generate_image(\"cat\")..."));
+        assert!(rendered.contains("-# 💭 *Checking results and drawing a cat.*"));
     }
 }
