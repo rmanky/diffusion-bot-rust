@@ -213,11 +213,17 @@ impl AgentRuntime {
         self.store.reset_session(channel_id)
     }
 
-    pub fn should_respond_to_message(&self, message: &Message, bot_user_id: u64) -> bool {
+    pub fn should_respond_to_message(
+        &self,
+        message: &Message,
+        bot_user_id: u64,
+        mentioned_bot_role_id: Option<u64>,
+    ) -> bool {
         if message.author.bot || message.author.id.get() == bot_user_id {
             return false;
         }
         message.guild_id.is_none()
+            || mentioned_bot_role_id.is_some()
             || message.mentions.iter().any(|u| u.id.get() == bot_user_id)
             || message
                 .referenced_message
@@ -225,8 +231,13 @@ impl AgentRuntime {
                 .is_some_and(|r| r.author.id.get() == bot_user_id)
     }
 
-    pub async fn handle_message_event(&self, message: &Message, services: &AgentServices<'_>) {
-        if !self.should_respond_to_message(message, services.bot_user_id) {
+    pub async fn handle_message_event(
+        &self,
+        message: &Message,
+        mentioned_bot_role_id: Option<u64>,
+        services: &AgentServices<'_>,
+    ) {
+        if !self.should_respond_to_message(message, services.bot_user_id, mentioned_bot_role_id) {
             return;
         }
 
@@ -248,7 +259,7 @@ impl AgentRuntime {
         };
 
         let outcome = self
-            .process_discord_message(message, services, status_msg_id)
+            .process_discord_message(message, mentioned_bot_role_id, services, status_msg_id)
             .await;
 
         match outcome {
@@ -313,6 +324,7 @@ impl AgentRuntime {
     async fn process_discord_message(
         &self,
         trigger: &Message,
+        mentioned_bot_role_id: Option<u64>,
         services: &AgentServices<'_>,
         status_msg_id: Option<Id<MessageMarker>>,
     ) -> Result<(ChannelSession, AgentTurnResult)> {
@@ -405,7 +417,11 @@ impl AgentRuntime {
         }
 
         image_data_urls.extend(trigger_images);
-        let cleaned_trigger = strip_bot_mention(&trigger.content, services.bot_user_id);
+        let cleaned_trigger = strip_bot_mention(
+            &trigger.content,
+            services.bot_user_id,
+            mentioned_bot_role_id,
+        );
         sections.push(format_message_line(
             trigger,
             &cleaned_trigger,
@@ -700,14 +716,18 @@ fn tail_thought(thought: &str, max_chars: usize) -> String {
     format!("...{clean_tail}")
 }
 
-fn strip_bot_mention(content: &str, bot_user_id: u64) -> String {
+fn strip_bot_mention(
+    content: &str,
+    bot_user_id: u64,
+    mentioned_bot_role_id: Option<u64>,
+) -> String {
     let plain = format!("<@{bot_user_id}>");
     let nick = format!("<@!{bot_user_id}>");
-    content
-        .replace(&plain, "")
-        .replace(&nick, "")
-        .trim()
-        .to_string()
+    let mut cleaned = content.replace(&plain, "").replace(&nick, "");
+    if let Some(role_id) = mentioned_bot_role_id {
+        cleaned = cleaned.replace(&format!("<@&{role_id}>"), "");
+    }
+    cleaned.trim().to_string()
 }
 
 pub fn split_discord_message(text: &str, max_chars: usize) -> Vec<String> {
@@ -781,12 +801,16 @@ mod tests {
     #[test]
     fn strips_bot_mentions() {
         assert_eq!(
-            strip_bot_mention("<@12345> hello there", 12345),
+            strip_bot_mention("<@12345> hello there", 12345, None),
             "hello there"
         );
         assert_eq!(
-            strip_bot_mention("<@!12345> draw a cat", 12345),
+            strip_bot_mention("<@!12345> draw a cat", 12345, None),
             "draw a cat"
+        );
+        assert_eq!(
+            strip_bot_mention("<@&99999> am I safe?", 12345, Some(99999)),
+            "am I safe?"
         );
     }
 

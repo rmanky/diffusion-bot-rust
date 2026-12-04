@@ -116,9 +116,11 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .set_global_commands(&command_data.command_definitions())
         .await?;
 
-    let cache = DefaultInMemoryCache::builder()
-        .message_cache_size(10)
-        .build();
+    let cache = Arc::new(
+        DefaultInMemoryCache::builder()
+            .message_cache_size(10)
+            .build(),
+    );
 
     while let Some(item) = shard.next_event(EventTypeFlags::all()).await {
         let event = match item {
@@ -147,6 +149,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             event,
             application_id,
             Arc::clone(&command_data),
+            Arc::clone(&cache),
         ));
     }
 
@@ -159,12 +162,22 @@ async fn handle_event(
     event: Event,
     application_id: Id<ApplicationMarker>,
     command_data: Arc<CommandDelegateData>,
+    cache: Arc<DefaultInMemoryCache>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     match event {
         Event::InteractionCreate(i) => {
             command_data.handle_interaction(i.0, application_id).await;
         }
         Event::MessageCreate(m) => {
+            let mentioned_bot_role_id = m.0.mention_roles.iter().find_map(|role_id| {
+                let role = cache.role(*role_id)?;
+                let is_bot_role = role
+                    .tags
+                    .as_ref()
+                    .and_then(|tags| tags.bot_id)
+                    .is_some_and(|id| id.get() == command_data.bot_user_id);
+                is_bot_role.then(|| role_id.get())
+            });
             let services = AgentServices {
                 reqwest_client: &command_data.reqwest_client,
                 twilight_client: &command_data.twilight_client,
@@ -174,7 +187,7 @@ async fn handle_event(
             };
             command_data
                 .agent
-                .handle_message_event(&m.0, &services)
+                .handle_message_event(&m.0, mentioned_bot_role_id, &services)
                 .await;
         }
         _ => {}
