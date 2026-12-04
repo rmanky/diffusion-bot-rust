@@ -109,7 +109,7 @@ impl CommandHandler for ChatCommand {
         let invoking_user_name = command_handler_data
             .invoking_user
             .as_ref()
-            .map(|u| u.name.as_str())
+            .map(crate::agent::tools::author_label)
             .unwrap_or("User");
         let invoking_user_id = command_handler_data
             .invoking_user

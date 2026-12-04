@@ -1,20 +1,22 @@
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose, Engine as _};
 use image::ImageFormat;
+use jiff::Timestamp;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
-use twilight_http::request::channel::reaction::RequestReactionType;
 use twilight_http::Client as TwilightClient;
 use twilight_model::channel::{Attachment as ChannelAttachment, Message};
-use twilight_model::id::marker::{ChannelMarker, MessageMarker};
+use twilight_model::id::marker::ChannelMarker;
 use twilight_model::id::Id;
+use twilight_model::user::User;
 
 use crate::commands::{balance, stats};
 use crate::solana::client::SolanaClient;
@@ -44,7 +46,6 @@ pub struct OutgoingAttachment {
 
 pub struct ToolContext<'a> {
     pub channel_id: Id<ChannelMarker>,
-    pub trigger_message_id: Option<Id<MessageMarker>>,
     pub invoking_user_id: Option<u64>,
     pub bot_user_id: u64,
     pub reqwest_client: &'a Client,
@@ -99,24 +100,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "description": "Number of messages to fetch (default 20, max 50)."
                     }
                 }
-            }),
-        ),
-        ToolDefinition::function(
-            "react_to_message",
-            "Add a Unicode emoji reaction to a Discord message in the current channel.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "emoji": {
-                        "type": "string",
-                        "description": "A single Unicode emoji such as \"🔥\", \"😂\", or \"👍\"."
-                    },
-                    "message_id": {
-                        "type": "string",
-                        "description": "Optional target Discord message ID. Defaults to the message that triggered you."
-                    }
-                },
-                "required": ["emoji"]
             }),
         ),
         ToolDefinition::function(
@@ -189,7 +172,6 @@ pub async fn execute_tool(ctx: &mut ToolContext<'_>, name: &str, raw_args: &str)
     let result = match name {
         "generate_image" => tool_generate_image(ctx, raw_args).await,
         "fetch_discord_history" => tool_fetch_discord_history(ctx, raw_args).await,
-        "react_to_message" => tool_react_to_message(ctx, raw_args).await,
         "web_search" => tool_web_search(ctx, raw_args).await,
         "web_fetch" => tool_web_fetch(ctx, raw_args).await,
         "wordle_stats" => tool_wordle_stats(ctx, raw_args).await,
@@ -280,27 +262,43 @@ pub async fn ingest_attachments(
     (notes, data_urls)
 }
 
-pub fn format_message_line(
-    label: Option<&str>,
-    msg: &Message,
-    body: &str,
-    attachment_notes: &[String],
-) -> String {
-    let prefix = match label {
-        Some(label) => format!("{label} "),
-        None => String::new(),
-    };
+pub fn author_label(user: &User) -> &str {
+    user.global_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&user.name)
+}
+
+pub fn format_timestamp_utc(unix_secs: i64) -> String {
+    Timestamp::from_second(unix_secs)
+        .map(|ts| ts.strftime("%m-%d %H:%M").to_string())
+        .unwrap_or_else(|_| "??-?? ??:??".to_string())
+}
+
+pub fn format_message_line(msg: &Message, body: &str, attachment_notes: &[String]) -> String {
+    let ts = format_timestamp_utc(msg.timestamp.as_secs());
+    let author = author_label(&msg.author);
     let suffix = if attachment_notes.is_empty() {
         String::new()
+    } else if body.trim().is_empty() {
+        attachment_notes.join(" ")
     } else {
         format!(" {}", attachment_notes.join(" "))
     };
-    format!(
-        "[{prefix}msg_id={} {} ({})]: {body}{suffix}",
-        msg.id.get(),
-        msg.author.name,
-        msg.author.id.get(),
-    )
+    format!("[{ts}] {author}: {body}{suffix}")
+}
+
+pub fn format_user_directory<'a>(
+    users: impl IntoIterator<Item = (u64, &'a str)>,
+) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut pairs = Vec::new();
+    for (id, name) in users {
+        if seen.insert(id) {
+            pairs.push(format!("{name}={id}"));
+        }
+    }
+    (!pairs.is_empty()).then(|| format!("Users: {}", pairs.join(", ")))
 }
 
 fn parse_args_or_default<T: DeserializeOwned + Default>(raw_args: &str, tool: &str) -> Result<T> {
@@ -402,59 +400,27 @@ async fn tool_fetch_discord_history(ctx: &mut ToolContext<'_>, raw_args: &str) -
 
     messages.sort_by_key(|m| m.id.get());
 
-    let mut lines = Vec::with_capacity(messages.len());
+    if messages.is_empty() {
+        return Ok("No older messages found.".to_string());
+    }
+
+    let oldest_id = messages[0].id.get();
+    let mut out = vec![format!("[History | oldest_id={oldest_id}]")];
+    if let Some(dir) = format_user_directory(
+        messages
+            .iter()
+            .map(|m| (m.author.id.get(), author_label(&m.author))),
+    ) {
+        out.push(dir);
+    }
+
     for msg in &messages {
         let (notes, _) =
             ingest_attachments(&msg.attachments, ctx.reqwest_client, ctx.store, 0).await;
-        lines.push(format_message_line(None, msg, &msg.content, &notes));
+        out.push(format_message_line(msg, &msg.content, &notes));
     }
 
-    if lines.is_empty() {
-        Ok("No older messages found.".to_string())
-    } else {
-        Ok(lines.join("\n"))
-    }
-}
-
-#[derive(Deserialize)]
-struct ReactArgs {
-    emoji: String,
-    message_id: Option<String>,
-}
-
-async fn tool_react_to_message(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<String> {
-    let args: ReactArgs =
-        serde_json::from_str(raw_args).context("parsing react_to_message arguments")?;
-    let target_id = match args.message_id.as_deref() {
-        Some(id_str) => Id::new(
-            id_str
-                .trim()
-                .parse::<u64>()
-                .context("message_id must be a numeric Discord ID")?,
-        ),
-        None => ctx
-            .trigger_message_id
-            .ok_or_else(|| anyhow!("No triggering message_id available to react to"))?,
-    };
-
-    let emoji = args.emoji.trim();
-    if emoji.is_empty() {
-        anyhow::bail!("emoji cannot be empty");
-    }
-
-    ctx.twilight_client
-        .create_reaction(
-            ctx.channel_id,
-            target_id,
-            &RequestReactionType::Unicode { name: emoji },
-        )
-        .await
-        .context("adding Discord reaction")?;
-
-    Ok(
-        json!({ "status": "reacted", "message_id": target_id.get().to_string(), "emoji": emoji })
-            .to_string(),
-    )
+    Ok(out.join("\n"))
 }
 
 #[derive(Deserialize)]
@@ -664,5 +630,13 @@ mod tests {
         assert!(is_image_attachment(Some("image/png"), "file.bin"));
         assert!(is_image_attachment(None, "photo.WEBP"));
         assert!(!is_image_attachment(Some("text/plain"), "notes.txt"));
+    }
+
+    #[test]
+    fn formats_user_directory_and_timestamps() {
+        let dir = format_user_directory([(1, "Alice"), (2, "Bob"), (1, "Alice")]);
+        assert_eq!(dir.as_deref(), Some("Users: Alice=1, Bob=2"));
+        assert_eq!(format_user_directory([]), None);
+        assert_eq!(format_timestamp_utc(1_700_000_000), "11-14 22:13");
     }
 }

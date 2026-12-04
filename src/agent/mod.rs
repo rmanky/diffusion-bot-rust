@@ -23,8 +23,8 @@ use crate::solana::storage::WalletDeriver;
 use self::client::{ChatMessage, OpenCodeClient, StreamDelta, StreamHandler};
 use self::session::{ChannelSession, SessionStore, MAX_STORED_MESSAGES};
 use self::tools::{
-    execute_tool, format_message_line, ingest_attachments, tool_definitions, OutgoingAttachment,
-    ToolContext,
+    author_label, execute_tool, format_message_line, format_timestamp_utc, format_user_directory,
+    ingest_attachments, tool_definitions, OutgoingAttachment, ToolContext,
 };
 
 const MAX_TOOL_ROUNDS: usize = 8;
@@ -345,19 +345,21 @@ impl AgentRuntime {
         } else {
             format!(" {}", notes.join(" "))
         };
-        let user_text = format!(
-            "[{} (id={}) via /chat]: {prompt}{suffix}",
-            invoking_user_name,
-            invoking_user_id.unwrap_or(0),
-        );
-        let user_msg = ChatMessage::user_multimodal(user_text, image_data_urls);
+        let ts = format_timestamp_utc(Timestamp::now().as_second());
+        let mut sections = Vec::new();
+        if let Some(uid) = invoking_user_id {
+            sections.push(format!("Users: {invoking_user_name}={uid}"));
+        }
+        sections.push(format!(
+            "[{ts}] {invoking_user_name} (/chat): {prompt}{suffix}"
+        ));
+        let user_msg = ChatMessage::user_multimodal(sections.join("\n"), image_data_urls);
 
         let result = self
             .run_turn_loop(
                 &mut session,
                 user_msg,
                 channel_id,
-                None,
                 invoking_user_id,
                 services,
                 status_out,
@@ -409,13 +411,14 @@ impl AgentRuntime {
         .await;
 
         let seen_ids: HashSet<u64> = context_messages.iter().map(|m| m.id.get()).collect();
-        let mut referenced_line: Option<String> = None;
-        let mut referenced_images = Vec::new();
-        if let Some(referenced) = trigger
+        let referenced_msg = trigger
             .referenced_message
             .as_deref()
-            .filter(|r| !seen_ids.contains(&r.id.get()))
-        {
+            .filter(|r| !seen_ids.contains(&r.id.get()));
+
+        let mut referenced_line: Option<String> = None;
+        let mut referenced_images = Vec::new();
+        if let Some(referenced) = referenced_msg {
             let remaining = MAX_INLINE_IMAGES.saturating_sub(trigger_images.len());
             let (ref_notes, ref_imgs) = ingest_attachments(
                 &referenced.attachments,
@@ -425,12 +428,20 @@ impl AgentRuntime {
             )
             .await;
             referenced_images = ref_imgs;
-            referenced_line = Some(format_message_line(
-                Some("Replied-to message"),
-                referenced,
-                &referenced.content,
-                &ref_notes,
+            referenced_line = Some(format!(
+                "[Replying to]\n{}",
+                format_message_line(referenced, &referenced.content, &ref_notes)
             ));
+        }
+
+        // Send a single deduplicated Name=ID map for participants in this turn.
+        let participant_users = context_messages
+            .iter()
+            .chain(referenced_msg)
+            .chain(std::iter::once(trigger))
+            .map(|m| (m.author.id.get(), author_label(&m.author)));
+        if let Some(dir) = format_user_directory(participant_users) {
+            sections.push(dir);
         }
 
         let mut remaining_image_slots = MAX_INLINE_IMAGES
@@ -451,11 +462,15 @@ impl AgentRuntime {
                 .await;
                 remaining_image_slots = remaining_image_slots.saturating_sub(imgs.len());
                 context_images_rev.extend(imgs.into_iter().rev());
-                formatted_lines[idx] = format_message_line(None, msg, &msg.content, &notes);
+                formatted_lines[idx] = format_message_line(msg, &msg.content, &notes);
             }
 
+            let oldest_id = context_messages[0].id.get();
             image_data_urls.extend(context_images_rev.into_iter().rev());
-            sections.push(format!("{context_heading}\n{}", formatted_lines.join("\n")));
+            sections.push(format!(
+                "[{context_heading} | oldest_id={oldest_id}]\n{}",
+                formatted_lines.join("\n")
+            ));
         }
 
         image_data_urls.extend(referenced_images);
@@ -466,7 +481,6 @@ impl AgentRuntime {
         image_data_urls.extend(trigger_images);
         let cleaned_trigger = strip_bot_mention(&trigger.content, services.bot_user_id);
         sections.push(format_message_line(
-            Some("Current message"),
             trigger,
             &cleaned_trigger,
             &trigger_notes,
@@ -479,7 +493,6 @@ impl AgentRuntime {
                 &mut session,
                 user_msg,
                 channel_id,
-                Some(trigger.id),
                 Some(trigger.author.id.get()),
                 services,
                 status_out,
@@ -510,7 +523,7 @@ impl AgentRuntime {
                 Ok(msgs)
             }
             .await;
-            ("[Channel messages since your last reply]", res)
+            ("Messages since last reply", res)
         } else {
             let res: Result<Vec<Message>> = async {
                 Ok(services
@@ -523,7 +536,7 @@ impl AgentRuntime {
                     .await?)
             }
             .await;
-            ("[Recent channel history before you were mentioned]", res)
+            ("Recent history", res)
         };
 
         let mut msgs = match fetched {
@@ -543,7 +556,6 @@ impl AgentRuntime {
         session: &mut ChannelSession,
         user_msg: ChatMessage,
         channel_id: Id<ChannelMarker>,
-        trigger_message_id: Option<Id<MessageMarker>>,
         invoking_user_id: Option<u64>,
         services: &AgentServices<'_>,
         status_out: &mut dyn StatusOutput,
@@ -551,7 +563,6 @@ impl AgentRuntime {
         let tools = tool_definitions();
         let mut tool_ctx = ToolContext {
             channel_id,
-            trigger_message_id,
             invoking_user_id,
             bot_user_id: services.bot_user_id,
             reqwest_client: services.reqwest_client,
@@ -653,11 +664,11 @@ Your Discord user ID is {bot_user_id}. Current time: {today}.\n\n\
 Guidelines:\n\
 - Be concise and conversational; format responses cleanly for Discord markdown.\n\
 - Use your tools whenever helpful: `generate_image` (create or edit images using `reference_image_ids` from `[image id=...]` tags), \
-`web_search` (current events/facts), `web_fetch` (read URLs friends share), `fetch_discord_history` (scroll further back in chat), \
-`wordle_stats` (Wordle leaderboard + score grid), `check_balances` (Solana token balances), and `react_to_message` (emoji reactions).\n\
-- Images returned by `generate_image` and `wordle_stats` are automatically attached to your Discord reply — don't invent fake image URLs, just briefly comment on the result.\n\
+`web_search` (current events/facts), `web_fetch` (read URLs friends share), `fetch_discord_history` (scroll further back using `oldest_id`), \
+`wordle_stats` (Wordle leaderboard + score grid), and `check_balances` (Solana token balances).\n\
+- Images returned by `generate_image` and `wordle_stats` are automatically attached to your Discord message — don't invent fake image URLs, just briefly comment on the result.\n\
 - When editing a previously shared or generated image, pass its `img_...` ID in `generate_image.reference_image_ids`.\n\
-- Messages include speaker names and Discord IDs like `Name (12345)`. You can mention users with `<@12345>` when natural."
+- Chat lines use `[MM-DD HH:MM] Name: text` (UTC) with a `Users: Name=ID` header; mention users with `<@ID>` when natural."
     )
 }
 
@@ -737,7 +748,7 @@ async fn finalize_discord_message(
 fn format_tool_label(name: &str, raw_args: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(raw_args).ok();
     let detail = parsed.as_ref().and_then(|v| {
-        ["prompt", "query", "url", "emoji", "scope"]
+        ["prompt", "query", "url", "scope"]
             .iter()
             .find_map(|key| v.get(*key).and_then(Value::as_str))
             .map(|s| truncate_chars(s.trim(), 50))
