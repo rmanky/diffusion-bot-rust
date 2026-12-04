@@ -48,13 +48,13 @@ pub struct OutgoingAttachment {
 pub struct ToolContext<'a> {
     pub channel_id: Id<ChannelMarker>,
     pub invoking_user_id: Option<u64>,
-    pub bot_user_id: u64,
     pub reqwest_client: &'a Client,
     pub twilight_client: &'a TwilightClient,
     pub solana_client: Option<&'a Arc<SolanaClient>>,
     pub wallet_deriver: Option<&'a Arc<WalletDeriver>>,
     pub store: &'a SessionStore,
     pub outgoing_attachments: Vec<OutgoingAttachment>,
+    pub pending_vision_images: Vec<(String, String)>,
 }
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
@@ -161,7 +161,20 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "user_id": {
                         "type": "string",
-                        "description": "Optional specific Discord user ID to check."
+                        "description": "Optional specific Discord user ID or known username to check."
+                    }
+                }
+            }),
+        ),
+        ToolDefinition::function(
+            "get_user_avatar",
+            "Fetch a Discord user's profile avatar so you can visually inspect it and/or pass its returned image_id to generate_image.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "user_id": {
+                        "type": "string",
+                        "description": "Optional Discord user ID (from the Users header) or known username. Defaults to the invoking user."
                     }
                 }
             }),
@@ -177,6 +190,7 @@ pub async fn execute_tool(ctx: &mut ToolContext<'_>, name: &str, raw_args: &str)
         "web_fetch" => tool_web_fetch(ctx, raw_args).await,
         "wordle_stats" => tool_wordle_stats(ctx, raw_args).await,
         "check_balances" => tool_check_balances(ctx, raw_args).await,
+        "get_user_avatar" => tool_get_user_avatar(ctx, raw_args).await,
         other => Err(anyhow!("Unknown tool `{other}`")),
     };
 
@@ -270,14 +284,17 @@ pub fn author_label(user: &User) -> &str {
         .unwrap_or(&user.name)
 }
 
-pub fn format_timestamp_utc(unix_secs: i64) -> String {
+pub fn format_timestamp_pacific(unix_secs: i64) -> String {
     Timestamp::from_second(unix_secs)
-        .map(|ts| ts.strftime("%m-%d %H:%M").to_string())
+        .map(|ts| match ts.in_tz("America/Los_Angeles") {
+            Ok(zoned) => zoned.strftime("%m-%d %H:%M").to_string(),
+            Err(_) => ts.strftime("%m-%d %H:%M").to_string(),
+        })
         .unwrap_or_else(|_| "??-?? ??:??".to_string())
 }
 
 pub fn format_message_line(msg: &Message, body: &str, attachment_notes: &[String]) -> String {
-    let ts = format_timestamp_utc(msg.timestamp.as_secs());
+    let ts = format_timestamp_pacific(msg.timestamp.as_secs());
     let author = author_label(&msg.author);
     let suffix = if attachment_notes.is_empty() {
         String::new()
@@ -517,8 +534,7 @@ async fn tool_wordle_stats(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<
         bytes: png,
     });
 
-    let resolved_description =
-        annotate_mentions_with_names(ctx.twilight_client, &description).await;
+    let resolved_description = replace_mentions_with_names(ctx.twilight_client, &description).await;
     let img_note = match image_id {
         Some(id) => format!(" (score grid image attached as image_id={id})"),
         None => " (score grid image attached)".to_string(),
@@ -553,41 +569,91 @@ async fn tool_check_balances(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
             .await
             .unwrap_or(0);
         lines.push(format!(
-            "Bot treasury (<@{}>): {} tokens",
-            ctx.bot_user_id,
+            "Bot treasury: {} tokens",
             balance::format_balance(treasury_bal)
         ));
         for (discord_id, pubkey) in wallet_deriver.get_all_cached().await {
             let bal = solana_client.get_token_balance(&pubkey).await.unwrap_or(0);
             let name = resolve_user_name(ctx.twilight_client, discord_id).await;
-            lines.push(format!(
-                "{name} (<@{discord_id}>): {} tokens",
-                balance::format_balance(bal)
-            ));
+            lines.push(format!("{name}: {} tokens", balance::format_balance(bal)));
         }
         return Ok(lines.join("\n"));
     }
 
-    let target_user_id = match args.user_id.as_deref() {
-        Some(raw) => raw
-            .trim()
-            .trim_start_matches("<@")
-            .trim_start_matches('!')
-            .trim_end_matches('>')
-            .parse::<u64>()
-            .context("invalid Discord user_id")?,
-        None => ctx
-            .invoking_user_id
-            .ok_or_else(|| anyhow!("Could not identify invoking user"))?,
-    };
+    let target_user_id = resolve_target_user_id(args.user_id.as_deref(), ctx.invoking_user_id)?;
 
     let pubkey = wallet_deriver.get_pubkey(target_user_id).await;
     let bal = solana_client.get_token_balance(&pubkey).await.unwrap_or(0);
     let name = resolve_user_name(ctx.twilight_client, target_user_id).await;
     Ok(format!(
-        "{name} (<@{target_user_id}>) has {} tokens (wallet: {pubkey})",
+        "{name} has {} tokens (wallet: {pubkey})",
         balance::format_balance(bal)
     ))
+}
+
+#[derive(Deserialize, Default)]
+struct GetUserAvatarArgs {
+    user_id: Option<String>,
+}
+
+async fn tool_get_user_avatar(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<String> {
+    let args: GetUserAvatarArgs = parse_args_or_default(raw_args, "get_user_avatar")?;
+    let target_user_id = resolve_target_user_id(args.user_id.as_deref(), ctx.invoking_user_id)?;
+
+    let user = ctx
+        .twilight_client
+        .user(Id::new(target_user_id))
+        .await
+        .context("fetching Discord user")?
+        .model()
+        .await
+        .context("decoding Discord user")?;
+
+    let avatar_url = match user.avatar {
+        Some(hash) => {
+            format!("https://cdn.discordapp.com/avatars/{target_user_id}/{hash}.png?size=512")
+        }
+        None => {
+            let index = (target_user_id >> 22) % 6;
+            format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
+        }
+    };
+
+    let (image_id, data_url) =
+        download_and_store_image(ctx.reqwest_client, ctx.store, &avatar_url).await?;
+    let display_name = stats::display_name_for_id(target_user_id)
+        .map(str::to_string)
+        .unwrap_or_else(|| author_label(&user).to_string());
+
+    ctx.pending_vision_images.push((
+        format!("Avatar of {display_name} (image_id={image_id})"),
+        data_url,
+    ));
+
+    Ok(json!({
+        "status": "loaded_for_vision",
+        "user_id": target_user_id.to_string(),
+        "name": display_name,
+        "image_id": image_id
+    })
+    .to_string())
+}
+
+fn resolve_target_user_id(raw: Option<&str>, default_user_id: Option<u64>) -> Result<u64> {
+    match raw {
+        Some(raw) => {
+            let trimmed = raw
+                .trim()
+                .trim_start_matches("<@")
+                .trim_start_matches('!')
+                .trim_end_matches('>');
+            if let Ok(id) = trimmed.parse::<u64>() {
+                return Ok(id);
+            }
+            stats::id_for_name(trimmed).ok_or_else(|| anyhow!("Could not resolve user_id `{raw}`"))
+        }
+        None => default_user_id.ok_or_else(|| anyhow!("Could not identify invoking user")),
+    }
 }
 
 async fn resolve_user_name(twilight_client: &TwilightClient, user_id: u64) -> String {
@@ -602,7 +668,7 @@ async fn resolve_user_name(twilight_client: &TwilightClient, user_id: u64) -> St
     user_id.to_string()
 }
 
-async fn annotate_mentions_with_names(twilight_client: &TwilightClient, text: &str) -> String {
+async fn replace_mentions_with_names(twilight_client: &TwilightClient, text: &str) -> String {
     let mut ids: Vec<u64> = MENTION_ID_RE
         .captures_iter(text)
         .filter_map(|cap| cap.get(1)?.as_str().parse::<u64>().ok())
@@ -613,8 +679,7 @@ async fn annotate_mentions_with_names(twilight_client: &TwilightClient, text: &s
     let mut out = text.to_string();
     for id in ids {
         let name = resolve_user_name(twilight_client, id).await;
-        let mention = format!("<@{id}>");
-        out = out.replace(&mention, &format!("{name} ({mention})"));
+        out = out.replace(&format!("<@{id}>"), &name);
     }
     out
 }
@@ -677,6 +742,6 @@ mod tests {
         let dir = format_user_directory([(1, "Alice"), (2, "Bob"), (1, "Alice")]);
         assert_eq!(dir.as_deref(), Some("Users: Alice=1, Bob=2"));
         assert_eq!(format_user_directory([]), None);
-        assert_eq!(format_timestamp_utc(1_700_000_000), "11-14 22:13");
+        assert_eq!(format_timestamp_pacific(1_700_000_000), "11-14 14:13");
     }
 }

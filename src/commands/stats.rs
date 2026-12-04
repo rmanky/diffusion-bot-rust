@@ -67,6 +67,14 @@ pub fn display_name_for_id(user_id: u64) -> Option<&'static str> {
         .map(|alias| alias.name.trim_start_matches('@'))
 }
 
+pub fn id_for_name(name: &str) -> Option<u64> {
+    let needle = name.trim().trim_start_matches('@').to_ascii_lowercase();
+    ALIASES
+        .iter()
+        .find(|alias| alias.name.trim_start_matches('@').to_ascii_lowercase() == needle)
+        .map(|alias| alias.id)
+}
+
 #[derive(CommandModel, CreateCommand)]
 #[command(name = "stats", desc = "Compute the Wordle leaderboard")]
 pub struct StatsCommand {

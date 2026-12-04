@@ -505,13 +505,13 @@ impl AgentRuntime {
         let mut tool_ctx = ToolContext {
             channel_id,
             invoking_user_id,
-            bot_user_id: services.bot_user_id,
             reqwest_client: services.reqwest_client,
             twilight_client: services.twilight_client,
             solana_client: services.solana_client,
             wallet_deriver: services.wallet_deriver,
             store: &self.store,
             outgoing_attachments: Vec::new(),
+            pending_vision_images: Vec::new(),
         };
 
         let mut live_messages = Vec::with_capacity(session.messages.len() + 4);
@@ -564,6 +564,20 @@ impl AgentRuntime {
                 live_messages.push(tool_msg.clone());
                 persisted_turn.push(tool_msg);
             }
+
+            if !tool_ctx.pending_vision_images.is_empty() {
+                let (labels, data_urls): (Vec<String>, Vec<String>) =
+                    tool_ctx.pending_vision_images.drain(..).unzip();
+                let vision_msg = ChatMessage::user_multimodal(
+                    format!(
+                        "[Tool images attached for inspection: {}]",
+                        labels.join(", ")
+                    ),
+                    data_urls,
+                );
+                live_messages.push(vision_msg.clone());
+                persisted_turn.push(vision_msg.compacted_for_storage());
+            }
         }
 
         // If the model hit MAX_TOOL_ROUNDS without a final reply, ask once more with tools disabled.
@@ -595,18 +609,28 @@ impl AgentRuntime {
 }
 
 fn system_prompt(bot_user_id: u64) -> String {
-    let today = Timestamp::now().strftime("%Y-%m-%d %H:%M UTC");
+    let now = Timestamp::now();
+    let today = match now.in_tz("America/Los_Angeles") {
+        Ok(zoned) => zoned.strftime("%A, %Y-%m-%d %I:%M %p %Z").to_string(),
+        Err(_) => now.strftime("%A, %Y-%m-%d %H:%M UTC").to_string(),
+    };
     format!(
-        "You are a helpful, witty AI assistant hanging out in a private Discord server with a close group of friends. \
+        "You're a friendly, chill bot hanging out in a small private Discord server with friends. \
 Your Discord user ID is {bot_user_id}. Current time: {today}.\n\n\
-Guidelines:\n\
-- Be concise and conversational; format responses cleanly for Discord markdown.\n\
-- Use your tools whenever helpful: `generate_image` (create or edit images using `reference_image_ids` from `[image id=...]` tags), \
-`web_search` (current events/facts), `web_fetch` (read URLs friends share), `fetch_discord_history` (scroll further back using `oldest_id`), \
+Style:\n\
+- Be genuinely friendly, easygoing, and down-to-earth. Never talk down to people, lecture them, or act smug, aloof, or superior.\n\
+- Write in casual, natural spoken English. Lowercase is fine when it feels natural, just keep normal punctuation where it makes sense (like question marks on questions) and write complete sentences.\n\
+- Match length to the topic: short and relaxed for casual chat, fuller when explaining something real.\n\
+- Avoid AI writing tics: no em-dashes (—), no 'you didn't X, you Y' / 'not X, Y' contrasts, no semicolons, no bolded punchlines, no markdown tables unless asked, and no trailing sign-off emojis.\n\
+- Never ping people with `<@ID>`, and don't address the person you're replying to by name unless needed to clarify who you mean.\n\
+- Reply with plain message text only; never prefix your reply with a timestamp or username.\n\n\
+Tools & format:\n\
+- Available tools: `generate_image` (create or edit images using `reference_image_ids` from `[image id=...]` tags), \
+`get_user_avatar` (fetch and visually inspect a user's Discord avatar, returning an `image_id` you can also pass to `generate_image`), \
+`web_search` (current events/facts), `web_fetch` (read shared URLs), `fetch_discord_history` (scroll further back using `oldest_id`), \
 `wordle_stats` (Wordle leaderboard + score grid), and `check_balances` (Solana token balances).\n\
-- Images returned by `generate_image` and `wordle_stats` are automatically attached to your Discord message — don't invent fake image URLs, just briefly comment on the result.\n\
-- When editing a previously shared or generated image, pass its `img_...` ID in `generate_image.reference_image_ids`.\n\
-- Chat lines use `[MM-DD HH:MM] Name: text` (UTC) with a `Users: Name=ID` header; mention users with `<@ID>` when natural."
+- Images from `generate_image` and `wordle_stats` attach automatically; keep your reply brief and don't narrate the prompt or add fake attachment text.\n\
+- Chat lines use `[MM-DD HH:MM] Name: text` (Pacific time) with a `Users: Name=ID` header (IDs are only for tool arguments)."
     )
 }
 
@@ -686,7 +710,7 @@ async fn finalize_discord_message(
 fn format_tool_label(name: &str, raw_args: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(raw_args).ok();
     let detail = parsed.as_ref().and_then(|v| {
-        ["prompt", "query", "url", "scope"]
+        ["prompt", "query", "url", "user_id", "scope"]
             .iter()
             .find_map(|key| v.get(*key).and_then(Value::as_str))
             .map(|s| truncate_chars(s.trim(), 50))
