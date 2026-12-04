@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use twilight_http::Client as TwilightClient;
-use twilight_model::channel::{Attachment as ChannelAttachment, Message};
+use twilight_model::channel::Message;
 use twilight_model::http::attachment::Attachment as HttpAttachment;
 use twilight_model::id::marker::{ChannelMarker, MessageMarker};
 use twilight_model::id::Id;
@@ -23,8 +23,8 @@ use crate::solana::storage::WalletDeriver;
 use self::client::{ChatMessage, OpenCodeClient, StreamDelta, StreamHandler};
 use self::session::{ChannelSession, SessionStore, MAX_STORED_MESSAGES};
 use self::tools::{
-    author_label, execute_tool, format_message_line, format_timestamp_utc, format_user_directory,
-    ingest_attachments, tool_definitions, OutgoingAttachment, ToolContext,
+    author_label, execute_tool, format_message_line, format_user_directory, ingest_attachments,
+    tool_definitions, OutgoingAttachment, ToolContext,
 };
 
 const MAX_TOOL_ROUNDS: usize = 8;
@@ -45,7 +45,6 @@ pub struct AgentRuntime {
 pub struct AgentTurnResult {
     pub text: String,
     pub attachments: Vec<OutgoingAttachment>,
-    pub tools_used: Vec<String>,
 }
 
 pub struct AgentServices<'a> {
@@ -54,11 +53,6 @@ pub struct AgentServices<'a> {
     pub solana_client: Option<&'a Arc<SolanaClient>>,
     pub wallet_deriver: Option<&'a Arc<WalletDeriver>>,
     pub bot_user_id: u64,
-}
-
-#[async_trait]
-pub trait StatusOutput: Send {
-    async fn update(&mut self, rendered: &str);
 }
 
 #[derive(Default)]
@@ -114,16 +108,24 @@ impl StatusState {
 
 struct LiveProgress<'a> {
     state: StatusState,
-    output: &'a mut dyn StatusOutput,
+    twilight_client: &'a TwilightClient,
+    channel_id: Id<ChannelMarker>,
+    message_id: Option<Id<MessageMarker>>,
     last_edit: Instant,
     last_rendered: String,
 }
 
 impl<'a> LiveProgress<'a> {
-    fn new(output: &'a mut dyn StatusOutput) -> Self {
+    fn new(
+        twilight_client: &'a TwilightClient,
+        channel_id: Id<ChannelMarker>,
+        message_id: Option<Id<MessageMarker>>,
+    ) -> Self {
         Self {
             state: StatusState::default(),
-            output,
+            twilight_client,
+            channel_id,
+            message_id,
             // Allow the first meaningful update to flush immediately.
             last_edit: Instant::now() - STREAM_EDIT_INTERVAL,
             last_rendered: String::new(),
@@ -131,6 +133,9 @@ impl<'a> LiveProgress<'a> {
     }
 
     async fn flush_if_due(&mut self, min_interval: Duration) {
+        let Some(msg_id) = self.message_id else {
+            return;
+        };
         if self.last_edit.elapsed() < min_interval {
             return;
         }
@@ -138,7 +143,14 @@ impl<'a> LiveProgress<'a> {
         if rendered == self.last_rendered {
             return;
         }
-        self.output.update(&rendered).await;
+        if let Err(err) = self
+            .twilight_client
+            .update_message(self.channel_id, msg_id)
+            .content(Some(&rendered))
+            .await
+        {
+            log::debug!("Failed to update live status message: {err}");
+        }
         self.last_rendered = rendered;
         self.last_edit = Instant::now();
     }
@@ -175,29 +187,6 @@ impl StreamHandler for LiveProgress<'_> {
     }
 }
 
-struct MessageStatusOutput<'a> {
-    twilight_client: &'a TwilightClient,
-    channel_id: Id<ChannelMarker>,
-    message_id: Option<Id<MessageMarker>>,
-}
-
-#[async_trait]
-impl StatusOutput for MessageStatusOutput<'_> {
-    async fn update(&mut self, rendered: &str) {
-        let Some(msg_id) = self.message_id else {
-            return;
-        };
-        if let Err(err) = self
-            .twilight_client
-            .update_message(self.channel_id, msg_id)
-            .content(Some(rendered))
-            .await
-        {
-            log::debug!("Failed to update live status message: {err}");
-        }
-    }
-}
-
 impl AgentRuntime {
     pub fn from_env(reqwest_client: ReqwestClient) -> Result<Self> {
         let client = OpenCodeClient::from_env(reqwest_client);
@@ -208,10 +197,6 @@ impl AgentRuntime {
             store,
             channel_locks: Mutex::new(HashMap::new()),
         })
-    }
-
-    pub fn model(&self) -> &str {
-        self.client.model()
     }
 
     async fn channel_lock(&self, channel_id: u64) -> Arc<Mutex<()>> {
@@ -262,14 +247,8 @@ impl AgentRuntime {
             }
         };
 
-        let mut status_out = MessageStatusOutput {
-            twilight_client: services.twilight_client,
-            channel_id,
-            message_id: status_msg_id,
-        };
-
         let outcome = self
-            .process_discord_message(message, services, &mut status_out)
+            .process_discord_message(message, services, status_msg_id)
             .await;
 
         match outcome {
@@ -321,59 +300,6 @@ impl AgentRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_slash_chat(
-        &self,
-        channel_id: Id<ChannelMarker>,
-        invoking_user_name: &str,
-        invoking_user_id: Option<u64>,
-        prompt: &str,
-        image: Option<&ChannelAttachment>,
-        services: &AgentServices<'_>,
-        status_out: &mut dyn StatusOutput,
-    ) -> Result<AgentTurnResult> {
-        let lock = self.channel_lock(channel_id.get()).await;
-        let _guard = lock.lock().await;
-
-        let mut session = self.load_or_rollover_session(channel_id.get(), true);
-        let attachments = image.map(std::slice::from_ref).unwrap_or(&[]);
-        let (notes, image_data_urls) =
-            ingest_attachments(attachments, services.reqwest_client, &self.store, 1).await;
-
-        let suffix = if notes.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", notes.join(" "))
-        };
-        let ts = format_timestamp_utc(Timestamp::now().as_second());
-        let mut sections = Vec::new();
-        if let Some(uid) = invoking_user_id {
-            sections.push(format!("Users: {invoking_user_name}={uid}"));
-        }
-        sections.push(format!(
-            "[{ts}] {invoking_user_name} (/chat): {prompt}{suffix}"
-        ));
-        let user_msg = ChatMessage::user_multimodal(sections.join("\n"), image_data_urls);
-
-        let result = self
-            .run_turn_loop(
-                &mut session,
-                user_msg,
-                channel_id,
-                invoking_user_id,
-                services,
-                status_out,
-            )
-            .await?;
-
-        session.touch();
-        if let Err(err) = self.store.save_session(&session) {
-            log::error!("Failed to save channel session after /chat: {err:#}");
-        }
-
-        Ok(result)
-    }
-
     fn load_or_rollover_session(&self, channel_id: u64, allow_stale_reset: bool) -> ChannelSession {
         let session = self.store.load_session(channel_id);
         if allow_stale_reset && session.is_stale(STALE_CHANNEL_SECS) {
@@ -388,7 +314,7 @@ impl AgentRuntime {
         &self,
         trigger: &Message,
         services: &AgentServices<'_>,
-        status_out: &mut dyn StatusOutput,
+        status_msg_id: Option<Id<MessageMarker>>,
     ) -> Result<(ChannelSession, AgentTurnResult)> {
         let channel_id = trigger.channel_id;
         let mut session =
@@ -495,7 +421,7 @@ impl AgentRuntime {
                 channel_id,
                 Some(trigger.author.id.get()),
                 services,
-                status_out,
+                status_msg_id,
             )
             .await?;
 
@@ -550,7 +476,6 @@ impl AgentRuntime {
         (heading, msgs)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_turn_loop(
         &self,
         session: &mut ChannelSession,
@@ -558,7 +483,7 @@ impl AgentRuntime {
         channel_id: Id<ChannelMarker>,
         invoking_user_id: Option<u64>,
         services: &AgentServices<'_>,
-        status_out: &mut dyn StatusOutput,
+        status_msg_id: Option<Id<MessageMarker>>,
     ) -> Result<AgentTurnResult> {
         let tools = tool_definitions();
         let mut tool_ctx = ToolContext {
@@ -579,8 +504,7 @@ impl AgentRuntime {
         live_messages.push(user_msg.clone());
 
         let mut persisted_turn = vec![user_msg.compacted_for_storage()];
-        let mut tools_used = Vec::new();
-        let mut progress = LiveProgress::new(status_out);
+        let mut progress = LiveProgress::new(services.twilight_client, channel_id, status_msg_id);
         let mut final_reply = None;
 
         for round in 0..MAX_TOOL_ROUNDS {
@@ -614,7 +538,6 @@ impl AgentRuntime {
             for call in calls {
                 let tool_name = call.function.name.clone();
                 let label = format_tool_label(&tool_name, &call.function.arguments);
-                tools_used.push(tool_name.clone());
 
                 progress.on_tool_start(label.clone()).await;
                 let output =
@@ -651,7 +574,6 @@ impl AgentRuntime {
         Ok(AgentTurnResult {
             text: final_text,
             attachments: tool_ctx.outgoing_attachments,
-            tools_used,
         })
     }
 }
@@ -831,7 +753,7 @@ pub fn split_discord_message(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
+fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() > max_chars {
         let truncated: String = s.chars().take(max_chars.saturating_sub(3)).collect();
         format!("{truncated}...")

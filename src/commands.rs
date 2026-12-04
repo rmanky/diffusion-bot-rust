@@ -19,23 +19,15 @@ use crate::agent::AgentRuntime;
 use crate::solana::client::SolanaClient;
 use crate::solana::storage::WalletDeriver;
 
-use self::{
-    balance::BalanceCommand, chat::ChatCommand, dream::DreamCommand, info::InfoCommand,
-    nano::NanoCommand, reset::ResetCommand, send::SendCommand, stats::StatsCommand,
-};
+use self::{balance::BalanceCommand, reset::ResetCommand, send::SendCommand, stats::StatsCommand};
 
 pub mod balance;
-mod chat;
-mod dream;
-mod info;
-mod nano;
 mod reset;
 mod send;
 pub mod stats;
 mod stats_grid;
 
 pub struct CommandHandlerData<'a> {
-    pub reqwest_client: ReqwestClient,
     pub interaction_client: InteractionClient<'a>,
     pub twilight_client: &'a TwilightClient,
     pub invoking_user: Option<User>,
@@ -79,11 +71,7 @@ pub trait CommandDelegate {
 impl CommandDelegate for CommandDelegateData {
     fn command_definitions(&self) -> Vec<Command> {
         [
-            DreamCommand::create_command(),
-            InfoCommand::create_command(),
-            ChatCommand::create_command(),
             ResetCommand::create_command(),
-            NanoCommand::create_command(),
             StatsCommand::create_command(),
             BalanceCommand::create_command(),
             SendCommand::create_command(),
@@ -108,7 +96,6 @@ impl CommandDelegate for CommandDelegateData {
 
             let command_handler_data = CommandHandlerData {
                 interaction_client: self.twilight_client.interaction(application_id),
-                reqwest_client: self.reqwest_client.to_owned(),
                 twilight_client: &self.twilight_client,
                 invoking_user,
                 channel_id: interaction.channel.as_ref().map(|c| c.id),
@@ -142,20 +129,8 @@ impl CommandDelegate for CommandDelegateData {
             }
 
             match command_name.as_str() {
-                "dream" => {
-                    dispatch!(DreamCommand);
-                }
-                "info" => {
-                    dispatch!(InfoCommand);
-                }
-                "chat" => {
-                    dispatch!(ChatCommand);
-                }
                 "reset" => {
                     dispatch!(ResetCommand);
-                }
-                "nano" => {
-                    dispatch!(NanoCommand);
                 }
                 "stats" => {
                     dispatch!(StatsCommand);
