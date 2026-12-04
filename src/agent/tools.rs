@@ -37,6 +37,7 @@ static SCRIPT_STYLE_RE: Lazy<Regex> = Lazy::new(|| {
 static TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<[^>]+>").unwrap());
 static WHITESPACE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t\r\f\v]+").unwrap());
 static MULTI_NEWLINE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\n{3,}").unwrap());
+static MENTION_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<@(\d+)>").unwrap());
 
 #[derive(Debug, Clone)]
 pub struct OutgoingAttachment {
@@ -510,13 +511,21 @@ async fn tool_wordle_stats(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<
     )
     .await?;
 
+    let image_id = ctx.store.save_image(&png).ok();
     ctx.outgoing_attachments.push(OutgoingAttachment {
         filename: "wordle-score-grid.png".to_string(),
         bytes: png,
     });
 
+    let resolved_description =
+        annotate_mentions_with_names(ctx.twilight_client, &description).await;
+    let img_note = match image_id {
+        Some(id) => format!(" (score grid image attached as image_id={id})"),
+        None => " (score grid image attached)".to_string(),
+    };
+
     Ok(format!(
-        "Wordle leaderboard (score grid image attached):\n{description}"
+        "Wordle leaderboard{img_note}:\n{resolved_description}"
     ))
 }
 
@@ -550,8 +559,9 @@ async fn tool_check_balances(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
         ));
         for (discord_id, pubkey) in wallet_deriver.get_all_cached().await {
             let bal = solana_client.get_token_balance(&pubkey).await.unwrap_or(0);
+            let name = resolve_user_name(ctx.twilight_client, discord_id).await;
             lines.push(format!(
-                "<@{discord_id}>: {} tokens",
+                "{name} (<@{discord_id}>): {} tokens",
                 balance::format_balance(bal)
             ));
         }
@@ -573,10 +583,40 @@ async fn tool_check_balances(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
 
     let pubkey = wallet_deriver.get_pubkey(target_user_id).await;
     let bal = solana_client.get_token_balance(&pubkey).await.unwrap_or(0);
+    let name = resolve_user_name(ctx.twilight_client, target_user_id).await;
     Ok(format!(
-        "<@{target_user_id}> has {} tokens (wallet: {pubkey})",
+        "{name} (<@{target_user_id}>) has {} tokens (wallet: {pubkey})",
         balance::format_balance(bal)
     ))
+}
+
+async fn resolve_user_name(twilight_client: &TwilightClient, user_id: u64) -> String {
+    if let Some(name) = stats::display_name_for_id(user_id) {
+        return name.to_string();
+    }
+    if let Ok(resp) = twilight_client.user(Id::new(user_id)).await {
+        if let Ok(user) = resp.model().await {
+            return author_label(&user).to_string();
+        }
+    }
+    user_id.to_string()
+}
+
+async fn annotate_mentions_with_names(twilight_client: &TwilightClient, text: &str) -> String {
+    let mut ids: Vec<u64> = MENTION_ID_RE
+        .captures_iter(text)
+        .filter_map(|cap| cap.get(1)?.as_str().parse::<u64>().ok())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut out = text.to_string();
+    for id in ids {
+        let name = resolve_user_name(twilight_client, id).await;
+        let mention = format!("<@{id}>");
+        out = out.replace(&mention, &format!("{name} ({mention})"));
+    }
+    out
 }
 
 pub fn is_image_attachment(content_type: Option<&str>, filename: &str) -> bool {

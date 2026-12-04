@@ -60,6 +60,13 @@ const ALIASES: &[Alias] = &[
     },
 ];
 
+pub fn display_name_for_id(user_id: u64) -> Option<&'static str> {
+    ALIASES
+        .iter()
+        .find(|alias| alias.id == user_id)
+        .map(|alias| alias.name.trim_start_matches('@'))
+}
+
 #[derive(CommandModel, CreateCommand)]
 #[command(name = "stats", desc = "Compute the Wordle leaderboard")]
 pub struct StatsCommand {
