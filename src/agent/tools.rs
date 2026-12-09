@@ -30,6 +30,7 @@ const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 const WEB_FETCH_MAX_CHARS: usize = 12_000;
 const MAX_IMAGE_DIM: u32 = 1024;
+const IMAGE_GEN_MODEL: &str = "gemini-nano-banana-3";
 
 static SCRIPT_STYLE_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>").unwrap()
@@ -352,18 +353,14 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
     }
     parts.push(json!({ "text": args.prompt }));
 
-    let model = if args.reference_image_ids.is_empty() {
-        "gemini-3.1-flash-lite-image"
-    } else {
-        "gemini-3.1-flash-image"
-    };
+    let model = IMAGE_GEN_MODEL;
 
     let (png_bytes, tier_used) = google_ai::generate_image(
         ctx.reqwest_client,
         model,
         parts,
         args.aspect_ratio.as_deref(),
-        &[GOOGLE_API_FREE_KEY, GOOGLE_API_PAID_KEY],
+        &[GOOGLE_API_PAID_KEY, GOOGLE_API_FREE_KEY],
     )
     .await
     .map_err(|e: GoogleAiError| anyhow!(e.message))?;

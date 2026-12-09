@@ -118,24 +118,26 @@ pub async fn generate_image<'a>(
             message: format!("Request blocked by safety filter: {reason}"),
         });
     }
-    let data = value["candidates"]
-        .as_array()
-        .and_then(|candidates| {
-            candidates
-                .iter()
-                .flat_map(|c| c["content"]["parts"].as_array())
-                .flatten()
-                .find_map(|part| part["inlineData"]["data"].as_str())
-        })
-        .ok_or_else(|| GoogleAiError {
-            message: "Response contained no image data.".to_string(),
-        })?;
+    let data = extract_image_data(&value).ok_or_else(|| GoogleAiError {
+        message: "Response contained no image data.".to_string(),
+    })?;
     general_purpose::STANDARD
         .decode(data)
         .map(|image| (image, response.tier_used))
         .map_err(|e| GoogleAiError {
             message: format!("Base64 Decode Error: {e}"),
         })
+}
+
+fn extract_image_data(value: &Value) -> Option<&str> {
+    value["candidates"].as_array().and_then(|candidates| {
+        candidates
+            .iter()
+            .flat_map(|c| c["content"]["parts"].as_array())
+            .flatten()
+            .filter(|part| part["thought"].as_bool() != Some(true))
+            .find_map(|part| part["inlineData"]["data"].as_str())
+    })
 }
 
 pub async fn search_web<'a>(
@@ -197,4 +199,25 @@ pub async fn search_web<'a>(
     }
 
     Ok((text, sources))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_image_data_skips_thought_images() {
+        let payload = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "inlineData": { "mimeType": "image/png", "data": "DRAFT" } },
+                        { "inlineData": { "mimeType": "image/png", "data": "FINAL" } }
+                    ]
+                }
+            }]
+        });
+
+        assert_eq!(extract_image_data(&payload), Some("FINAL"));
+    }
 }
