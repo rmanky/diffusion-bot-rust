@@ -30,6 +30,7 @@ const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 const WEB_FETCH_MAX_CHARS: usize = 12_000;
 const MAX_IMAGE_DIM: u32 = 1024;
+const MAX_REFERENCE_IMAGES: usize = 6;
 const IMAGE_GEN_MODEL: &str = "gemini-nano-banana-3";
 
 static SCRIPT_STYLE_RE: Lazy<Regex> = Lazy::new(|| {
@@ -62,7 +63,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
             "generate_image",
-            "Generate a new image from a text prompt, or edit/remix up to 2 existing images referenced by their image_id (from user attachments or previously generated images). The generated image is automatically attached to your Discord reply.",
+            "Generate a new image from a text prompt, or edit/remix up to 6 existing images referenced by their image_id (from user attachments, avatars, or previously generated images). The generated image is automatically attached to your Discord reply.",
             json!({
                 "type": "object",
                 "properties": {
@@ -72,14 +73,14 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "aspect_ratio": {
                         "type": "string",
-                        "enum": ["1:1", "16:9", "9:16", "4:3", "3:4"],
-                        "description": "Optional aspect ratio for text-to-image generation."
+                        "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "4:1", "1:4", "8:1", "1:8"],
+                        "description": "Optional aspect ratio for the generated image. Omit to auto-infer or preserve the input image's ratio."
                     },
                     "reference_image_ids": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "maxItems": 2,
-                        "description": "Optional list of image_ids (e.g. [\"img_1a2b3c4d\"]) to use as input for image editing or remixing."
+                        "maxItems": MAX_REFERENCE_IMAGES,
+                        "description": "Optional list of up to 6 image_ids (e.g. [\"img_1a2b3c4d\"]) to use as input for image editing or remixing."
                     }
                 },
                 "required": ["prompt"]
@@ -341,7 +342,7 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
         serde_json::from_str(raw_args).context("parsing generate_image arguments")?;
 
     let mut parts = Vec::new();
-    for image_id in args.reference_image_ids.iter().take(2) {
+    for image_id in args.reference_image_ids.iter().take(MAX_REFERENCE_IMAGES) {
         let bytes = ctx.store.load_image(image_id)?;
         let encoded = general_purpose::STANDARD.encode(&bytes);
         parts.push(json!({
