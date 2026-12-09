@@ -146,7 +146,7 @@ pub async fn search_web<'a>(
     keys: &[GoogleApiKey<'a>],
 ) -> Result<(String, Vec<String>), GoogleAiError> {
     let url =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
     let body = json!({
         "contents": [{ "parts": [{ "text": query }] }],
         "tools": [{ "google_search": {} }]
@@ -176,6 +176,7 @@ pub async fn search_web<'a>(
         .map(|parts| {
             parts
                 .iter()
+                .filter(|p| p["thought"].as_bool() != Some(true))
                 .filter_map(|p| p["text"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n")
