@@ -33,6 +33,10 @@ const DELTA_CONTEXT_LIMIT: u16 = 30;
 const MAX_INLINE_IMAGES: usize = 4;
 const STALE_CHANNEL_SECS: i64 = 24 * 60 * 60;
 const DISCORD_CHUNK_LIMIT: usize = 1950;
+const INITIAL_STATUS_TEXT: &str = "-# Thinking...";
+const MAX_STATUS_LINES: usize = 3;
+const MAX_THOUGHT_CHARS: usize = 180;
+const MIN_PREVIEW_CHARS: usize = 24;
 const STREAM_EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 const TOOL_EDIT_INTERVAL: Duration = Duration::from_millis(400);
 
@@ -55,29 +59,148 @@ pub struct AgentServices<'a> {
     pub bot_user_id: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolStatus {
+    Preparing,
+    Running,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProgressEntry {
+    Thought(String),
+    Tool { label: String, status: ToolStatus },
+}
+
 #[derive(Default)]
 struct StatusState {
-    completed_tools: Vec<String>,
-    active_tool: Option<String>,
-    current_thought: String,
+    entries: Vec<ProgressEntry>,
     draft_text: String,
 }
 
 impl StatusState {
     fn start_round(&mut self) {
-        self.current_thought.clear();
         self.draft_text.clear();
-        self.active_tool = None;
+        self.entries.retain(|entry| {
+            !matches!(
+                entry,
+                ProgressEntry::Tool {
+                    status: ToolStatus::Preparing | ToolStatus::Running,
+                    ..
+                }
+            )
+        });
+    }
+
+    fn push_thought(&mut self, chunk: &str) {
+        match self.entries.last_mut() {
+            Some(ProgressEntry::Thought(thought)) => thought.push_str(chunk),
+            _ => self.entries.push(ProgressEntry::Thought(chunk.to_string())),
+        }
+    }
+
+    fn push_draft(&mut self, chunk: &str) {
+        self.draft_text.push_str(chunk);
+    }
+
+    fn on_tool_call_started(&mut self, name: String) {
+        self.draft_text.clear();
+        match self.entries.last_mut() {
+            Some(ProgressEntry::Tool {
+                label,
+                status: ToolStatus::Preparing,
+            }) => {
+                *label = name;
+            }
+            _ => {
+                self.entries.push(ProgressEntry::Tool {
+                    label: name,
+                    status: ToolStatus::Preparing,
+                });
+            }
+        }
+    }
+
+    fn on_tool_start(&mut self, label: String) {
+        self.draft_text.clear();
+        if let Some(ProgressEntry::Tool {
+            label: existing,
+            status,
+        }) = self.entries.iter_mut().find(|entry| {
+            matches!(
+                entry,
+                ProgressEntry::Tool {
+                    status: ToolStatus::Preparing,
+                    ..
+                }
+            )
+        }) {
+            *existing = label;
+            *status = ToolStatus::Running;
+        } else {
+            self.entries.push(ProgressEntry::Tool {
+                label,
+                status: ToolStatus::Running,
+            });
+        }
+    }
+
+    fn on_tool_finish(&mut self, label: String) {
+        if let Some(ProgressEntry::Tool {
+            label: existing,
+            status,
+        }) = self.entries.iter_mut().find(|entry| {
+            matches!(
+                entry,
+                ProgressEntry::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            )
+        }) {
+            *existing = label;
+            *status = ToolStatus::Done;
+        } else {
+            self.entries.push(ProgressEntry::Tool {
+                label,
+                status: ToolStatus::Done,
+            });
+        }
+    }
+
+    fn has_pending_tool(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                ProgressEntry::Tool {
+                    status: ToolStatus::Preparing | ToolStatus::Running,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn completed_tool_labels(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ProgressEntry::Tool {
+                    label,
+                    status: ToolStatus::Done,
+                } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn render(&self) -> String {
         let draft = self.draft_text.trim();
-        if !draft.is_empty() && self.active_tool.is_none() {
+        if !self.has_pending_tool() && is_preview_ready(draft) {
             let mut out = truncate_chars(draft, 1750);
-            if !self.completed_tools.is_empty() {
-                let summary = self
-                    .completed_tools
-                    .iter()
+            let completed = self.completed_tool_labels();
+            if !completed.is_empty() {
+                let summary = completed
+                    .into_iter()
                     .map(|t| format!("✓ {t}"))
                     .collect::<Vec<_>>()
                     .join(" · ");
@@ -86,22 +209,40 @@ impl StatusState {
             return out;
         }
 
+        let last_idx = self.entries.len().saturating_sub(1);
         let mut lines = Vec::new();
-        let recent_start = self.completed_tools.len().saturating_sub(4);
-        for tool in &self.completed_tools[recent_start..] {
-            lines.push(format!("-# ✓ {tool}"));
+        for (idx, entry) in self.entries.iter().enumerate() {
+            match entry {
+                ProgressEntry::Thought(raw) => {
+                    let thought = tail_thought(raw, MAX_THOUGHT_CHARS);
+                    if thought.is_empty() {
+                        continue;
+                    }
+                    let is_trailing = idx == last_idx;
+                    if is_trailing && !is_preview_ready(&thought) {
+                        continue;
+                    }
+                    if !is_trailing && !thought.contains(' ') && thought.chars().count() < 10 {
+                        continue;
+                    }
+                    lines.push(format!("-# 💭 *{thought}*"));
+                }
+                ProgressEntry::Tool { label, status } => match status {
+                    ToolStatus::Preparing | ToolStatus::Running => {
+                        lines.push(format!("-# ⏳ {label}..."));
+                    }
+                    ToolStatus::Done => {
+                        lines.push(format!("-# ✓ {label}"));
+                    }
+                },
+            }
         }
-        if let Some(active) = &self.active_tool {
-            lines.push(format!("-# ⏳ {active}..."));
-        }
-        let thought = tail_thought(&self.current_thought, 180);
-        if !thought.is_empty() {
-            lines.push(format!("-# 💭 *{thought}*"));
-        }
+
         if lines.is_empty() {
-            "-# Thinking...".to_string()
+            INITIAL_STATUS_TEXT.to_string()
         } else {
-            lines.join("\n")
+            let start = lines.len().saturating_sub(MAX_STATUS_LINES);
+            lines[start..].join("\n")
         }
     }
 }
@@ -126,9 +267,9 @@ impl<'a> LiveProgress<'a> {
             twilight_client,
             channel_id,
             message_id,
-            // Allow the first meaningful update to flush immediately.
+            // Allow the first meaningful update to flush immediately once ready.
             last_edit: Instant::now() - STREAM_EDIT_INTERVAL,
-            last_rendered: String::new(),
+            last_rendered: INITIAL_STATUS_TEXT.to_string(),
         }
     }
 
@@ -156,13 +297,12 @@ impl<'a> LiveProgress<'a> {
     }
 
     async fn on_tool_start(&mut self, label: String) {
-        self.state.active_tool = Some(label);
-        self.flush_if_due(TOOL_EDIT_INTERVAL).await;
+        self.state.on_tool_start(label);
+        self.flush_if_due(Duration::ZERO).await;
     }
 
     async fn on_tool_finish(&mut self, label: String) {
-        self.state.active_tool = None;
-        self.state.completed_tools.push(label);
+        self.state.on_tool_finish(label);
         self.flush_if_due(TOOL_EDIT_INTERVAL).await;
     }
 }
@@ -172,16 +312,16 @@ impl StreamHandler for LiveProgress<'_> {
     async fn on_delta(&mut self, delta: StreamDelta) {
         match delta {
             StreamDelta::Reasoning(chunk) => {
-                self.state.current_thought.push_str(&chunk);
+                self.state.push_thought(&chunk);
                 self.flush_if_due(STREAM_EDIT_INTERVAL).await;
             }
             StreamDelta::Content(chunk) => {
-                self.state.draft_text.push_str(&chunk);
+                self.state.push_draft(&chunk);
                 self.flush_if_due(STREAM_EDIT_INTERVAL).await;
             }
             StreamDelta::ToolCallStarted { name } => {
-                self.state.active_tool = Some(name);
-                self.flush_if_due(TOOL_EDIT_INTERVAL).await;
+                self.state.on_tool_call_started(name);
+                self.flush_if_due(STREAM_EDIT_INTERVAL).await;
             }
         }
     }
@@ -248,7 +388,7 @@ impl AgentRuntime {
         let status_msg_id = match services
             .twilight_client
             .create_message(channel_id)
-            .content("-# Thinking...")
+            .content(INITIAL_STATUS_TEXT)
             .await
         {
             Ok(resp) => resp.model().await.ok().map(|m| m.id),
@@ -721,12 +861,13 @@ fn format_tool_label(name: &str, raw_args: &str) -> String {
     }
 }
 
+fn is_preview_ready(text: &str) -> bool {
+    text.chars().count() >= MIN_PREVIEW_CHARS
+}
+
 fn tail_thought(thought: &str, max_chars: usize) -> String {
-    let collapsed = thought
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace(['*', '`', '\n', '\r'], "");
+    let sanitized = thought.replace(['*', '`'], "");
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     let char_count = collapsed.chars().count();
     if char_count <= max_chars {
         return collapsed;
@@ -736,6 +877,7 @@ fn tail_thought(thought: &str, max_chars: usize) -> String {
     let clean_tail = tail
         .find(' ')
         .map(|idx| tail[idx + 1..].trim_start())
+        .filter(|s| !s.is_empty() && s.chars().count() >= max_chars / 2)
         .unwrap_or(tail.as_str());
     format!("...{clean_tail}")
 }
@@ -846,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_tool_labels_and_status_display() {
+    fn formats_tool_labels_and_chronological_status_display() {
         assert_eq!(
             format_tool_label("web_search", r#"{"query":"seattle weather"}"#),
             "web_search(\"seattle weather\")"
@@ -854,15 +996,93 @@ mod tests {
         assert_eq!(format_tool_label("wordle_stats", "{}"), "wordle_stats");
 
         let mut state = StatusState::default();
-        assert_eq!(state.render(), "-# Thinking...");
-        state
-            .completed_tools
-            .push("web_search(\"news\")".to_string());
-        state.active_tool = Some("generate_image(\"cat\")".to_string());
-        state.current_thought = "Checking *results* and drawing a cat.".to_string();
-        let rendered = state.render();
-        assert!(rendered.contains("-# ✓ web_search(\"news\")"));
-        assert!(rendered.contains("-# ⏳ generate_image(\"cat\")..."));
-        assert!(rendered.contains("-# 💭 *Checking results and drawing a cat.*"));
+        assert_eq!(state.render(), INITIAL_STATUS_TEXT);
+
+        // First token / short thought should not flash just the emoji and first word.
+        state.push_thought("Okay");
+        assert_eq!(state.render(), INITIAL_STATUS_TEXT);
+
+        // Once enough thought accumulates, it renders cleanly without stray markdown.
+        state.push_thought(", checking *results* and drawing a cat.");
+        assert_eq!(
+            state.render(),
+            "-# 💭 *Okay, checking results and drawing a cat.*"
+        );
+
+        // Tool calls appear below the thinking that led to them.
+        state.on_tool_call_started("web_search".to_string());
+        assert_eq!(
+            state.render(),
+            "-# 💭 *Okay, checking results and drawing a cat.*\n-# ⏳ web_search..."
+        );
+
+        state.on_tool_start("web_search(\"news\")".to_string());
+        assert_eq!(
+            state.render(),
+            "-# 💭 *Okay, checking results and drawing a cat.*\n-# ⏳ web_search(\"news\")..."
+        );
+
+        state.on_tool_finish("web_search(\"news\")".to_string());
+        state.on_tool_start("generate_image(\"cat\")".to_string());
+        assert_eq!(
+            state.render(),
+            concat!(
+                "-# 💭 *Okay, checking results and drawing a cat.*\n",
+                "-# ✓ web_search(\"news\")\n",
+                "-# ⏳ generate_image(\"cat\")..."
+            )
+        );
+
+        // Completing the second tool and starting a new round's thought keeps only the last 3 items
+        // in chronological order (tool -> tool -> thinking), waiting until the new thought is ready.
+        state.on_tool_finish("generate_image(\"cat\")".to_string());
+        state.start_round();
+        state.push_thought("Nice");
+        assert_eq!(
+            state.render(),
+            concat!(
+                "-# 💭 *Okay, checking results and drawing a cat.*\n",
+                "-# ✓ web_search(\"news\")\n",
+                "-# ✓ generate_image(\"cat\")"
+            )
+        );
+
+        state.push_thought(", now I have everything needed to reply.");
+        assert_eq!(
+            state.render(),
+            concat!(
+                "-# ✓ web_search(\"news\")\n",
+                "-# ✓ generate_image(\"cat\")\n",
+                "-# 💭 *Nice, now I have everything needed to reply.*"
+            )
+        );
+
+        // Short draft text does not overwrite the timeline until enough content is streamed.
+        state.push_draft("Here");
+        assert_eq!(
+            state.render(),
+            concat!(
+                "-# ✓ web_search(\"news\")\n",
+                "-# ✓ generate_image(\"cat\")\n",
+                "-# 💭 *Nice, now I have everything needed to reply.*"
+            )
+        );
+
+        state.push_draft(" is the cat picture along with the news!");
+        assert_eq!(
+            state.render(),
+            "Here is the cat picture along with the news!\n\n-# ✓ web_search(\"news\") · ✓ generate_image(\"cat\")"
+        );
+    }
+
+    #[test]
+    fn tail_thought_strips_markdown_cleanly_without_broken_italics() {
+        assert_eq!(tail_thought("hello * ", 180), "hello");
+        assert_eq!(tail_thought("foo `bar` **baz**", 180), "foo bar baz");
+
+        let long_url = format!("{} ok", "a".repeat(200));
+        let tailed = tail_thought(&long_url, 40);
+        assert!(tailed.starts_with("..."));
+        assert!(tailed.chars().count() >= 30);
     }
 }
