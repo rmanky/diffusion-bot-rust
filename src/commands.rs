@@ -9,20 +9,18 @@ use twilight_model::{
         interaction::{Interaction, InteractionData},
     },
     id::{
-        marker::{ApplicationMarker, ChannelMarker, InteractionMarker},
+        marker::{ApplicationMarker, InteractionMarker},
         Id,
     },
     user::User,
 };
 
-use crate::agent::AgentRuntime;
 use crate::solana::client::SolanaClient;
 use crate::solana::storage::WalletDeriver;
 
-use self::{balance::BalanceCommand, reset::ResetCommand, send::SendCommand, stats::StatsCommand};
+use self::{balance::BalanceCommand, send::SendCommand, stats::StatsCommand};
 
 pub mod balance;
-mod reset;
 mod send;
 pub mod stats;
 mod stats_grid;
@@ -31,10 +29,8 @@ pub struct CommandHandlerData<'a> {
     pub interaction_client: InteractionClient<'a>,
     pub twilight_client: &'a TwilightClient,
     pub invoking_user: Option<User>,
-    pub channel_id: Option<Id<ChannelMarker>>,
     pub solana_client: Option<Arc<SolanaClient>>,
     pub wallet_deriver: Option<Arc<WalletDeriver>>,
-    pub agent: Arc<AgentRuntime>,
     pub bot_user_id: u64,
 }
 
@@ -53,7 +49,6 @@ pub struct CommandDelegateData {
     pub twilight_client: TwilightClient,
     pub solana_client: Option<Arc<SolanaClient>>,
     pub wallet_deriver: Option<Arc<WalletDeriver>>,
-    pub agent: Arc<AgentRuntime>,
     pub bot_user_id: u64,
 }
 
@@ -71,7 +66,6 @@ pub trait CommandDelegate {
 impl CommandDelegate for CommandDelegateData {
     fn command_definitions(&self) -> Vec<Command> {
         [
-            ResetCommand::create_command(),
             StatsCommand::create_command(),
             BalanceCommand::create_command(),
             SendCommand::create_command(),
@@ -98,10 +92,8 @@ impl CommandDelegate for CommandDelegateData {
                 interaction_client: self.twilight_client.interaction(application_id),
                 twilight_client: &self.twilight_client,
                 invoking_user,
-                channel_id: interaction.channel.as_ref().map(|c| c.id),
                 solana_client: self.solana_client.clone(),
                 wallet_deriver: self.wallet_deriver.clone(),
-                agent: Arc::clone(&self.agent),
                 bot_user_id: self.bot_user_id,
             };
 
@@ -129,9 +121,6 @@ impl CommandDelegate for CommandDelegateData {
             }
 
             match command_name.as_str() {
-                "reset" => {
-                    dispatch!(ResetCommand);
-                }
                 "stats" => {
                     dispatch!(StatsCommand);
                 }

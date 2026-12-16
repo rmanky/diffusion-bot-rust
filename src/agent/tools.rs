@@ -8,13 +8,12 @@ use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 use twilight_http::Client as TwilightClient;
 use twilight_model::channel::{Attachment as ChannelAttachment, Message};
-use twilight_model::id::marker::ChannelMarker;
 use twilight_model::id::Id;
 use twilight_model::user::User;
 
@@ -24,7 +23,6 @@ use crate::solana::storage::WalletDeriver;
 use crate::utils::google_ai::{self, GoogleAiError, GOOGLE_API_FREE_KEY, GOOGLE_API_PAID_KEY};
 
 use super::client::ToolDefinition;
-use super::session::SessionStore;
 
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -47,14 +45,41 @@ pub struct OutgoingAttachment {
     pub bytes: Vec<u8>,
 }
 
+/// Holds images for the duration of a single message turn only.
+#[derive(Default)]
+pub struct ImageStore {
+    images: HashMap<String, Vec<u8>>,
+}
+
+impl ImageStore {
+    pub fn save_image(&mut self, bytes: &[u8]) -> String {
+        let image_id = format!("img_{}", random_hex(4));
+        self.images.insert(image_id.clone(), bytes.to_vec());
+        image_id
+    }
+
+    pub fn load_image(&self, image_id: &str) -> Result<Vec<u8>> {
+        self.images
+            .get(image_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Image `{image_id}` is no longer available; images only live for the current message"))
+    }
+}
+
+fn random_hex(num_bytes: usize) -> String {
+    use rand::Rng;
+    let mut bytes = vec![0u8; num_bytes];
+    rand::rng().fill(&mut bytes[..]);
+    hex::encode(bytes)
+}
+
 pub struct ToolContext<'a> {
-    pub channel_id: Id<ChannelMarker>,
     pub invoking_user_id: Option<u64>,
     pub reqwest_client: &'a Client,
     pub twilight_client: &'a TwilightClient,
     pub solana_client: Option<&'a Arc<SolanaClient>>,
     pub wallet_deriver: Option<&'a Arc<WalletDeriver>>,
-    pub store: &'a SessionStore,
+    pub images: &'a mut ImageStore,
     pub outgoing_attachments: Vec<OutgoingAttachment>,
     pub pending_vision_images: Vec<(String, String)>,
 }
@@ -84,25 +109,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": ["prompt"]
-            }),
-        ),
-        ToolDefinition::function(
-            "fetch_discord_history",
-            "Fetch older messages from the current Discord channel to look further back in conversation history.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "before_message_id": {
-                        "type": "string",
-                        "description": "Optional Discord message ID to fetch messages older than. Omit to fetch the most recent messages."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 50,
-                        "description": "Number of messages to fetch (default 20, max 50)."
-                    }
-                }
             }),
         ),
         ToolDefinition::function(
@@ -187,7 +193,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
 pub async fn execute_tool(ctx: &mut ToolContext<'_>, name: &str, raw_args: &str) -> String {
     let result = match name {
         "generate_image" => tool_generate_image(ctx, raw_args).await,
-        "fetch_discord_history" => tool_fetch_discord_history(ctx, raw_args).await,
         "web_search" => tool_web_search(ctx, raw_args).await,
         "web_fetch" => tool_web_fetch(ctx, raw_args).await,
         "wordle_stats" => tool_wordle_stats(ctx, raw_args).await,
@@ -205,11 +210,11 @@ pub async fn execute_tool(ctx: &mut ToolContext<'_>, name: &str, raw_args: &str)
     }
 }
 
-/// Downloads an image URL, resizes it to at most 1024x1024 PNG, saves it into
-/// `SessionStore`, and returns `(image_id, data_url)` for vision + future edits.
+/// Downloads an image URL, resizes it to at most 1024x1024 PNG, keeps it in the
+/// current turn's image store, and returns `(image_id, data_url)`.
 pub async fn download_and_store_image(
     http: &Client,
-    store: &SessionStore,
+    images: &mut ImageStore,
     url: &str,
 ) -> Result<(String, String)> {
     let bytes = http
@@ -232,7 +237,7 @@ pub async fn download_and_store_image(
         .context("encoding PNG")?;
     let png_bytes = png_buf.into_inner();
 
-    let image_id = store.save_image(&png_bytes)?;
+    let image_id = images.save_image(&png_bytes);
     let data_url = format!(
         "data:image/png;base64,{}",
         general_purpose::STANDARD.encode(&png_bytes)
@@ -240,12 +245,12 @@ pub async fn download_and_store_image(
     Ok((image_id, data_url))
 }
 
-/// Downloads image attachments into `SessionStore`, returning formatted inline notes
-/// and up to `max_inline` base64 data URLs for multimodal model input.
+/// Downloads image attachments into the current turn's image store, returning
+/// formatted inline notes and up to `max_inline` base64 data URLs for vision.
 pub async fn ingest_attachments(
     attachments: &[ChannelAttachment],
     http: &Client,
-    store: &SessionStore,
+    images: &mut ImageStore,
     max_inline: usize,
 ) -> (Vec<String>, Vec<String>) {
     let mut notes = Vec::new();
@@ -253,7 +258,7 @@ pub async fn ingest_attachments(
 
     for att in attachments {
         if is_image_attachment(att.content_type.as_deref(), &att.filename) {
-            match download_and_store_image(http, store, &att.url).await {
+            match download_and_store_image(http, images, &att.url).await {
                 Ok((img_id, data_url)) => {
                     notes.push(format!("[image id={img_id} file={}]", att.filename));
                     if data_urls.len() < max_inline {
@@ -343,7 +348,7 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
 
     let mut parts = Vec::new();
     for image_id in args.reference_image_ids.iter().take(MAX_REFERENCE_IMAGES) {
-        let bytes = ctx.store.load_image(image_id)?;
+        let bytes = ctx.images.load_image(image_id)?;
         let encoded = general_purpose::STANDARD.encode(&bytes);
         parts.push(json!({
             "inline_data": {
@@ -366,7 +371,7 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
     .await
     .map_err(|e: GoogleAiError| anyhow!(e.message))?;
 
-    let image_id = ctx.store.save_image(&png_bytes)?;
+    let image_id = ctx.images.save_image(&png_bytes);
     let filename = format!("{image_id}.png");
     ctx.outgoing_attachments.push(OutgoingAttachment {
         filename: filename.clone(),
@@ -381,62 +386,6 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
         "tier": tier_used
     })
     .to_string())
-}
-
-#[derive(Deserialize, Default)]
-struct FetchHistoryArgs {
-    before_message_id: Option<String>,
-    limit: Option<u16>,
-}
-
-async fn tool_fetch_discord_history(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<String> {
-    let args: FetchHistoryArgs = parse_args_or_default(raw_args, "fetch_discord_history")?;
-    let limit = args.limit.unwrap_or(20).clamp(1, 50);
-
-    let mut messages = if let Some(before_str) = args.before_message_id.as_deref() {
-        let before_id = before_str
-            .trim()
-            .parse::<u64>()
-            .context("before_message_id must be a numeric Discord ID")?;
-        ctx.twilight_client
-            .channel_messages(ctx.channel_id)
-            .before(Id::new(before_id))
-            .limit(limit)
-            .await?
-            .model()
-            .await?
-    } else {
-        ctx.twilight_client
-            .channel_messages(ctx.channel_id)
-            .limit(limit)
-            .await?
-            .model()
-            .await?
-    };
-
-    messages.sort_by_key(|m| m.id.get());
-
-    if messages.is_empty() {
-        return Ok("No older messages found.".to_string());
-    }
-
-    let oldest_id = messages[0].id.get();
-    let mut out = vec![format!("[History | oldest_id={oldest_id}]")];
-    if let Some(dir) = format_user_directory(
-        messages
-            .iter()
-            .map(|m| (m.author.id.get(), author_label(&m.author))),
-    ) {
-        out.push(dir);
-    }
-
-    for msg in &messages {
-        let (notes, _) =
-            ingest_attachments(&msg.attachments, ctx.reqwest_client, ctx.store, 0).await;
-        out.push(format_message_line(msg, &msg.content, &notes));
-    }
-
-    Ok(out.join("\n"))
 }
 
 #[derive(Deserialize)]
@@ -526,7 +475,7 @@ async fn tool_wordle_stats(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<
     )
     .await?;
 
-    let image_id = ctx.store.save_image(&png).ok();
+    let image_id = Some(ctx.images.save_image(&png));
     ctx.outgoing_attachments.push(OutgoingAttachment {
         filename: "wordle-score-grid.png".to_string(),
         bytes: png,
@@ -618,7 +567,7 @@ async fn tool_get_user_avatar(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resu
     };
 
     let (image_id, data_url) =
-        download_and_store_image(ctx.reqwest_client, ctx.store, &avatar_url).await?;
+        download_and_store_image(ctx.reqwest_client, ctx.images, &avatar_url).await?;
     let display_name = stats::display_name_for_id(target_user_id)
         .map(str::to_string)
         .unwrap_or_else(|| author_label(&user).to_string());

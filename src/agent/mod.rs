@@ -1,5 +1,4 @@
 pub mod client;
-pub mod session;
 pub mod tools;
 
 use anyhow::Result;
@@ -7,7 +6,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use reqwest::Client as ReqwestClient;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -21,17 +20,13 @@ use crate::solana::client::SolanaClient;
 use crate::solana::storage::WalletDeriver;
 
 use self::client::{ChatMessage, OpenCodeClient, StreamDelta, StreamHandler};
-use self::session::{ChannelSession, SessionStore, MAX_STORED_MESSAGES};
 use self::tools::{
     author_label, execute_tool, format_message_line, format_user_directory, ingest_attachments,
-    tool_definitions, OutgoingAttachment, ToolContext,
+    tool_definitions, ImageStore, OutgoingAttachment, ToolContext,
 };
 
 const MAX_TOOL_ROUNDS: usize = 8;
-const INITIAL_CONTEXT_LIMIT: u16 = 20;
-const DELTA_CONTEXT_LIMIT: u16 = 30;
 const MAX_INLINE_IMAGES: usize = 4;
-const STALE_CHANNEL_SECS: i64 = 24 * 60 * 60;
 const DISCORD_CHUNK_LIMIT: usize = 1950;
 const INITIAL_STATUS_TEXT: &str = "-# Thinking...";
 const MAX_STATUS_LINES: usize = 3;
@@ -42,7 +37,6 @@ const TOOL_EDIT_INTERVAL: Duration = Duration::from_millis(400);
 
 pub struct AgentRuntime {
     client: OpenCodeClient,
-    store: SessionStore,
     channel_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
 }
 
@@ -330,11 +324,9 @@ impl StreamHandler for LiveProgress<'_> {
 impl AgentRuntime {
     pub fn from_env(reqwest_client: ReqwestClient) -> Result<Self> {
         let client = OpenCodeClient::from_env(reqwest_client);
-        let store = SessionStore::from_env()?;
         log::info!("Agent runtime initialized with model `{}`", client.model());
         Ok(Self {
             client,
-            store,
             channel_locks: Mutex::new(HashMap::new()),
         })
     }
@@ -345,12 +337,6 @@ impl AgentRuntime {
             .entry(channel_id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
-    }
-
-    pub async fn reset_channel(&self, channel_id: u64) -> Result<bool> {
-        let lock = self.channel_lock(channel_id).await;
-        let _guard = lock.lock().await;
-        self.store.reset_session(channel_id)
     }
 
     pub fn should_respond_to_message(
@@ -398,13 +384,12 @@ impl AgentRuntime {
             }
         };
 
-        let outcome = self
+        match self
             .process_discord_message(message, mentioned_bot_role_id, services, status_msg_id)
-            .await;
-
-        match outcome {
-            Ok((mut session, result)) => {
-                match finalize_discord_message(
+            .await
+        {
+            Ok(result) => {
+                if let Err(err) = finalize_discord_message(
                     services.twilight_client,
                     channel_id,
                     status_msg_id,
@@ -413,19 +398,7 @@ impl AgentRuntime {
                 )
                 .await
                 {
-                    Ok(last_sent_id) => {
-                        let high_water = last_sent_id
-                            .map(|id| id.get().max(message.id.get()))
-                            .unwrap_or_else(|| message.id.get());
-                        session.last_seen_message_id = Some(high_water);
-                        session.touch();
-                        if let Err(err) = self.store.save_session(&session) {
-                            log::error!("Failed to save channel session: {err:#}");
-                        }
-                    }
-                    Err(err) => {
-                        log::error!("Failed to send agent reply to Discord: {err:#}");
-                    }
+                    log::error!("Failed to send agent reply to Discord: {err:#}");
                 }
             }
             Err(err) => {
@@ -451,112 +424,52 @@ impl AgentRuntime {
         }
     }
 
-    fn load_or_rollover_session(&self, channel_id: u64, allow_stale_reset: bool) -> ChannelSession {
-        let session = self.store.load_session(channel_id);
-        if allow_stale_reset && session.is_stale(STALE_CHANNEL_SECS) {
-            log::info!("Resetting stale channel session {channel_id} (>24h idle)");
-            ChannelSession::new(channel_id)
-        } else {
-            session
-        }
-    }
-
     async fn process_discord_message(
         &self,
         trigger: &Message,
         mentioned_bot_role_id: Option<u64>,
         services: &AgentServices<'_>,
         status_msg_id: Option<Id<MessageMarker>>,
-    ) -> Result<(ChannelSession, AgentTurnResult)> {
+    ) -> Result<AgentTurnResult> {
         let channel_id = trigger.channel_id;
-        let mut session =
-            self.load_or_rollover_session(channel_id.get(), trigger.guild_id.is_some());
-
-        let (context_heading, context_messages) = self
-            .fetch_context_messages(channel_id, trigger, &session, services)
-            .await;
-
+        let mut images = ImageStore::default();
         let mut image_data_urls: Vec<String> = Vec::new();
         let mut sections: Vec<String> = Vec::new();
 
-        // Prioritize inline vision slots: triggering message -> replied-to message -> newest unseen context.
-        let (trigger_notes, trigger_images) = ingest_attachments(
-            &trigger.attachments,
-            services.reqwest_client,
-            &self.store,
-            MAX_INLINE_IMAGES,
-        )
-        .await;
-
-        let seen_ids: HashSet<u64> = context_messages.iter().map(|m| m.id.get()).collect();
-        let referenced_msg = trigger
-            .referenced_message
-            .as_deref()
-            .filter(|r| !seen_ids.contains(&r.id.get()));
-
-        let mut referenced_line: Option<String> = None;
-        let mut referenced_images = Vec::new();
-        if let Some(referenced) = referenced_msg {
-            let remaining = MAX_INLINE_IMAGES.saturating_sub(trigger_images.len());
-            let (ref_notes, ref_imgs) = ingest_attachments(
-                &referenced.attachments,
-                services.reqwest_client,
-                &self.store,
-                remaining,
-            )
-            .await;
-            referenced_images = ref_imgs;
-            referenced_line = Some(format!(
-                "[Replying to]\n{}",
-                format_message_line(referenced, &referenced.content, &ref_notes)
-            ));
-        }
-
-        // Send a single deduplicated Name=ID map for participants in this turn.
-        let participant_users = context_messages
-            .iter()
-            .chain(referenced_msg)
+        let referenced = trigger.referenced_message.as_deref();
+        let participant_users = referenced
+            .into_iter()
             .chain(std::iter::once(trigger))
             .map(|m| (m.author.id.get(), author_label(&m.author)));
         if let Some(dir) = format_user_directory(participant_users) {
             sections.push(dir);
         }
 
-        let mut remaining_image_slots = MAX_INLINE_IMAGES
-            .saturating_sub(trigger_images.len())
-            .saturating_sub(referenced_images.len());
-
-        if !context_messages.is_empty() {
-            let mut formatted_lines = vec![String::new(); context_messages.len()];
-            let mut context_images_rev: Vec<String> = Vec::new();
-
-            for (idx, msg) in context_messages.iter().enumerate().rev() {
-                let (notes, imgs) = ingest_attachments(
-                    &msg.attachments,
-                    services.reqwest_client,
-                    &self.store,
-                    remaining_image_slots,
-                )
-                .await;
-                remaining_image_slots = remaining_image_slots.saturating_sub(imgs.len());
-                context_images_rev.extend(imgs.into_iter().rev());
-                formatted_lines[idx] = format_message_line(msg, &msg.content, &notes);
-            }
-
-            let oldest_id = context_messages[0].id.get();
-            image_data_urls.extend(context_images_rev.into_iter().rev());
+        if let Some(referenced) = referenced {
+            let (ref_notes, ref_imgs) = ingest_attachments(
+                &referenced.attachments,
+                services.reqwest_client,
+                &mut images,
+                MAX_INLINE_IMAGES,
+            )
+            .await;
+            image_data_urls.extend(ref_imgs);
             sections.push(format!(
-                "[{context_heading} | oldest_id={oldest_id}]\n{}",
-                formatted_lines.join("\n")
+                "[Replying to]\n{}",
+                format_message_line(referenced, &referenced.content, &ref_notes)
             ));
         }
 
-        image_data_urls.extend(referenced_images);
-        if let Some(ref_line) = referenced_line {
-            sections.push(ref_line);
-        }
-
+        let remaining_image_slots = MAX_INLINE_IMAGES.saturating_sub(image_data_urls.len());
+        let (trigger_notes, trigger_images) = ingest_attachments(
+            &trigger.attachments,
+            services.reqwest_client,
+            &mut images,
+            remaining_image_slots,
+        )
+        .await;
         image_data_urls.extend(trigger_images);
+
         let cleaned_trigger = strip_bot_mention(
             &trigger.content,
             services.bot_user_id,
@@ -569,97 +482,46 @@ impl AgentRuntime {
         ));
 
         let user_msg = ChatMessage::user_multimodal(sections.join("\n\n"), image_data_urls);
+        let request_id = format!("msg-{}", trigger.id.get());
 
-        let result = self
-            .run_turn_loop(
-                &mut session,
-                user_msg,
-                channel_id,
-                Some(trigger.author.id.get()),
-                services,
-                status_msg_id,
-            )
-            .await?;
-
-        Ok((session, result))
-    }
-
-    async fn fetch_context_messages(
-        &self,
-        channel_id: Id<ChannelMarker>,
-        trigger: &Message,
-        session: &ChannelSession,
-        services: &AgentServices<'_>,
-    ) -> (&'static str, Vec<Message>) {
-        let (heading, fetched) = if let Some(last_seen_id) = session.last_seen_message_id {
-            let res: Result<Vec<Message>> = async {
-                let mut msgs = services
-                    .twilight_client
-                    .channel_messages(channel_id)
-                    .after(Id::new(last_seen_id))
-                    .limit(DELTA_CONTEXT_LIMIT)
-                    .await?
-                    .model()
-                    .await?;
-                msgs.retain(|m| m.id != trigger.id && m.author.id.get() != services.bot_user_id);
-                Ok(msgs)
-            }
-            .await;
-            ("Messages since last reply", res)
-        } else {
-            let res: Result<Vec<Message>> = async {
-                Ok(services
-                    .twilight_client
-                    .channel_messages(channel_id)
-                    .before(trigger.id)
-                    .limit(INITIAL_CONTEXT_LIMIT)
-                    .await?
-                    .model()
-                    .await?)
-            }
-            .await;
-            ("Recent history", res)
-        };
-
-        let mut msgs = match fetched {
-            Ok(msgs) => msgs,
-            Err(err) => {
-                log::warn!("Failed to fetch Discord context for {heading}: {err:#}");
-                Vec::new()
-            }
-        };
-        msgs.sort_by_key(|m| m.id.get());
-        (heading, msgs)
+        self.run_turn_loop(
+            user_msg,
+            channel_id,
+            &request_id,
+            Some(trigger.author.id.get()),
+            services,
+            status_msg_id,
+            &mut images,
+        )
+        .await
     }
 
     async fn run_turn_loop(
         &self,
-        session: &mut ChannelSession,
         user_msg: ChatMessage,
         channel_id: Id<ChannelMarker>,
+        request_id: &str,
         invoking_user_id: Option<u64>,
         services: &AgentServices<'_>,
         status_msg_id: Option<Id<MessageMarker>>,
+        images: &mut ImageStore,
     ) -> Result<AgentTurnResult> {
         let tools = tool_definitions();
         let mut tool_ctx = ToolContext {
-            channel_id,
             invoking_user_id,
             reqwest_client: services.reqwest_client,
             twilight_client: services.twilight_client,
             solana_client: services.solana_client,
             wallet_deriver: services.wallet_deriver,
-            store: &self.store,
+            images,
             outgoing_attachments: Vec::new(),
             pending_vision_images: Vec::new(),
         };
 
-        let mut live_messages = Vec::with_capacity(session.messages.len() + 4);
-        live_messages.push(ChatMessage::system(system_prompt(services.bot_user_id)));
-        live_messages.extend(session.messages.iter().cloned());
-        live_messages.push(user_msg.clone());
-
-        let mut persisted_turn = vec![user_msg.compacted_for_storage()];
+        let mut live_messages = vec![
+            ChatMessage::system(system_prompt(services.bot_user_id)),
+            user_msg,
+        ];
         let mut progress = LiveProgress::new(services.twilight_client, channel_id, status_msg_id);
         let mut final_reply = None;
 
@@ -667,12 +529,7 @@ impl AgentRuntime {
             progress.state.start_round();
             let reply = self
                 .client
-                .chat_completion_streaming(
-                    &session.session_id,
-                    &live_messages,
-                    &tools,
-                    &mut progress,
-                )
+                .chat_completion_streaming(request_id, &live_messages, &tools, &mut progress)
                 .await?;
 
             let calls = reply.tool_calls.clone().unwrap_or_default();
@@ -688,8 +545,7 @@ impl AgentRuntime {
                 channel_id.get()
             );
 
-            live_messages.push(reply.clone());
-            persisted_turn.push(reply.compacted_for_storage());
+            live_messages.push(reply);
 
             for call in calls {
                 let tool_name = call.function.name.clone();
@@ -700,23 +556,19 @@ impl AgentRuntime {
                     execute_tool(&mut tool_ctx, &tool_name, &call.function.arguments).await;
                 progress.on_tool_finish(label).await;
 
-                let tool_msg = ChatMessage::tool_result(call.id, tool_name, output);
-                live_messages.push(tool_msg.clone());
-                persisted_turn.push(tool_msg);
+                live_messages.push(ChatMessage::tool_result(call.id, tool_name, output));
             }
 
             if !tool_ctx.pending_vision_images.is_empty() {
                 let (labels, data_urls): (Vec<String>, Vec<String>) =
                     tool_ctx.pending_vision_images.drain(..).unzip();
-                let vision_msg = ChatMessage::user_multimodal(
+                live_messages.push(ChatMessage::user_multimodal(
                     format!(
                         "[Tool images attached for inspection: {}]",
                         labels.join(", ")
                     ),
                     data_urls,
-                );
-                live_messages.push(vision_msg.clone());
-                persisted_turn.push(vision_msg.compacted_for_storage());
+                ));
             }
         }
 
@@ -726,23 +578,13 @@ impl AgentRuntime {
             None => {
                 progress.state.start_round();
                 self.client
-                    .chat_completion_streaming(
-                        &session.session_id,
-                        &live_messages,
-                        &[],
-                        &mut progress,
-                    )
+                    .chat_completion_streaming(request_id, &live_messages, &[], &mut progress)
                     .await?
             }
         };
 
-        let final_text = final_reply.text_content().trim().to_string();
-        persisted_turn.push(final_reply.compacted_for_storage());
-        session.messages.extend(persisted_turn);
-        session.prune(MAX_STORED_MESSAGES);
-
         Ok(AgentTurnResult {
-            text: final_text,
+            text: final_reply.text_content().trim().to_string(),
             attachments: tool_ctx.outgoing_attachments,
         })
     }
@@ -767,10 +609,11 @@ Style:\n\
 Tools & format:\n\
 - Available tools: `generate_image` (create or edit images using `reference_image_ids` from `[image id=...]` tags), \
 `get_user_avatar` (fetch and visually inspect a user's Discord avatar, returning an `image_id` you can also pass to `generate_image`), \
-`web_search` (current events/facts), `web_fetch` (read shared URLs), `fetch_discord_history` (scroll further back using `oldest_id`), \
+`web_search` (current events/facts), `web_fetch` (read shared URLs), \
 `wordle_stats` (Wordle leaderboard + score grid), and `check_balances` (Solana token balances).\n\
 - Images from `generate_image` and `wordle_stats` attach automatically; keep your reply brief and don't narrate the prompt or add fake attachment text.\n\
-- Chat lines use `[MM-DD HH:MM] Name: text` (Pacific time) with a `Users: Name=ID` header (IDs are only for tool arguments)."
+- You only receive the message that mentioned you and, if it was a reply, the message it replied to. You have no chat history or memory between messages.\n\
+- Messages use `[MM-DD HH:MM] Name: text` (Pacific time) with a `Users: Name=ID` header (IDs are only for tool arguments)."
     )
 }
 
@@ -780,7 +623,7 @@ async fn finalize_discord_message(
     status_msg_id: Option<Id<MessageMarker>>,
     text: &str,
     attachments: Vec<OutgoingAttachment>,
-) -> Result<Option<Id<MessageMarker>>> {
+) -> Result<()> {
     let http_attachments: Vec<HttpAttachment> = attachments
         .into_iter()
         .enumerate()
@@ -793,30 +636,23 @@ async fn finalize_discord_message(
     }
 
     if chunks.is_empty() {
-        let sent_id = if let Some(msg_id) = status_msg_id {
+        if let Some(msg_id) = status_msg_id {
             twilight_client
                 .update_message(channel_id, msg_id)
                 .content(Some(""))
                 .attachments(&http_attachments)
-                .await?
-                .model()
-                .await?
-                .id
+                .await?;
         } else {
             twilight_client
                 .create_message(channel_id)
                 .attachments(&http_attachments)
-                .await?
-                .model()
-                .await?
-                .id
-        };
-        return Ok(Some(sent_id));
+                .await?;
+        }
+        return Ok(());
     }
 
-    let mut last_id = None;
     for (idx, chunk) in chunks.iter().enumerate() {
-        let sent_id = if idx == 0 {
+        if idx == 0 {
             if let Some(msg_id) = status_msg_id {
                 let mut req = twilight_client
                     .update_message(channel_id, msg_id)
@@ -824,27 +660,23 @@ async fn finalize_discord_message(
                 if !http_attachments.is_empty() {
                     req = req.attachments(&http_attachments);
                 }
-                req.await?.model().await?.id
+                req.await?;
             } else {
                 let mut req = twilight_client.create_message(channel_id).content(chunk);
                 if !http_attachments.is_empty() {
                     req = req.attachments(&http_attachments);
                 }
-                req.await?.model().await?.id
+                req.await?;
             }
         } else {
             twilight_client
                 .create_message(channel_id)
                 .content(chunk)
-                .await?
-                .model()
-                .await?
-                .id
-        };
-        last_id = Some(sent_id);
+                .await?;
+        }
     }
 
-    Ok(last_id)
+    Ok(())
 }
 
 fn format_tool_label(name: &str, raw_args: &str) -> String {

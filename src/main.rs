@@ -106,7 +106,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         twilight_client,
         solana_client,
         wallet_deriver,
-        agent,
         bot_user_id,
     });
 
@@ -149,6 +148,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             event,
             application_id,
             Arc::clone(&command_data),
+            Arc::clone(&agent),
             Arc::clone(&cache),
         ));
     }
@@ -162,6 +162,7 @@ async fn handle_event(
     event: Event,
     application_id: Id<ApplicationMarker>,
     command_data: Arc<CommandDelegateData>,
+    agent: Arc<AgentRuntime>,
     cache: Arc<DefaultInMemoryCache>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     match event {
@@ -185,8 +186,7 @@ async fn handle_event(
                 wallet_deriver: command_data.wallet_deriver.as_ref(),
                 bot_user_id: command_data.bot_user_id,
             };
-            command_data
-                .agent
+            agent
                 .handle_message_event(&m.0, mentioned_bot_role_id, &services)
                 .await;
         }

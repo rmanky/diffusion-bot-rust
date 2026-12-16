@@ -8,11 +8,6 @@ processes = []
 
 [env]
 RUST_LOG = "diffusion_bot_rust=info,error"
-AGENT_DATA_DIR = "/data/agent"
-
-[mounts]
-source = "agent_data"
-destination = "/data"
 
 [experimental]
 # required because we can't infer your binary's name

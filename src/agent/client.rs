@@ -281,10 +281,6 @@ impl MessageContent {
                 .join("\n"),
         }
     }
-
-    pub fn strip_images(&self) -> Self {
-        Self::Text(self.as_text())
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -376,16 +372,6 @@ impl ChatMessage {
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),
             ..Default::default()
-        }
-    }
-
-    /// Returns a compact version safe to persist across turns:
-    /// strips inline base64 image payloads and reasoning traces.
-    pub fn compacted_for_storage(&self) -> Self {
-        Self {
-            content: self.content.as_ref().map(MessageContent::strip_images),
-            reasoning_content: None,
-            ..self.clone()
         }
     }
 
@@ -510,19 +496,6 @@ mod tests {
         assert_eq!(calls[0].id, "call_1");
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[0].function.arguments, r#"{"city":"Tokyo"}"#);
-    }
-
-    #[test]
-    fn compacts_multimodal_messages_for_storage() {
-        let msg = ChatMessage::user_multimodal(
-            "Check [image img_1]".to_string(),
-            vec!["data:image/png;base64,AAAA".to_string()],
-        );
-        let compacted = msg.compacted_for_storage();
-        assert_eq!(
-            compacted.content,
-            Some(MessageContent::Text("Check [image img_1]".to_string()))
-        );
     }
 
     #[tokio::test]
