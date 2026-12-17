@@ -9,9 +9,15 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use twilight_http::Client as TwilightClient;
 use twilight_model::channel::{Attachment as ChannelAttachment, Message};
 use twilight_model::id::Id;
@@ -27,6 +33,29 @@ use super::client::ToolDefinition;
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
 const WEB_FETCH_MAX_CHARS: usize = 12_000;
+const SANDBOX_BWRAP_PATH: &str = "/usr/bin/bwrap";
+const SANDBOX_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const SANDBOX_MIN_TIMEOUT_MS: u64 = 1_000;
+const SANDBOX_MAX_TIMEOUT_MS: u64 = 120_000;
+const SANDBOX_MAX_COMMAND_CHARS: usize = 32_000;
+const SANDBOX_MAX_OUTPUT_BYTES: usize = 16_000;
+const SANDBOX_BWRAP_ARGS: &str = "
+    --unshare-all --share-net --unshare-user --disable-userns --die-with-parent
+    --new-session --clearenv --cap-drop ALL --ro-bind /usr /usr
+    --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib --symlink usr/lib64 /lib64
+    --ro-bind-try /etc/alternatives /etc/alternatives --ro-bind-try /etc/ssl/certs /etc/ssl/certs
+    --ro-bind-try /etc/ssl/openssl.cnf /etc/ssl/openssl.cnf --ro-bind-try /etc/ca-certificates /etc/ca-certificates
+    --ro-bind-try /etc/ca-certificates.conf /etc/ca-certificates.conf --ro-bind-try /etc/resolv.conf /etc/resolv.conf
+    --ro-bind-try /etc/hosts /etc/hosts --ro-bind-try /etc/nsswitch.conf /etc/nsswitch.conf
+    --ro-bind-try /etc/passwd /etc/passwd --ro-bind-try /etc/group /etc/group
+    --ro-bind-try /etc/localtime /etc/localtime --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache
+    --proc /proc --dev /dev
+";
+const SANDBOX_BWRAP_TAIL: &str = "
+    --remount-ro / --chdir /workspace
+    --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    --setenv HOME /workspace --setenv TMPDIR /tmp --setenv LANG C.UTF-8 --setenv TERM dumb
+";
 const MAX_IMAGE_DIM: u32 = 1024;
 const MAX_REFERENCE_IMAGES: usize = 6;
 const IMAGE_GEN_MODEL: &str = "gemini-nano-banana-3";
@@ -82,6 +111,50 @@ pub struct ToolContext<'a> {
     pub images: &'a mut ImageStore,
     pub outgoing_attachments: Vec<OutgoingAttachment>,
     pub pending_vision_images: Vec<(String, String)>,
+    pub sandbox_workspace: &'a Path,
+}
+
+/// Per-reply sandbox workspace shared by all `sandbox_exec` calls in one turn.
+pub struct SandboxWorkspace {
+    path: PathBuf,
+}
+
+impl SandboxWorkspace {
+    pub fn create() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("sandbox-{}", random_hex(12)));
+        std::fs::create_dir(&path).context("creating sandbox workspace")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn make_writable(path: &Path) {
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                make_writable(&entry.path());
+            }
+        }
+    }
+}
+
+impl Drop for SandboxWorkspace {
+    fn drop(&mut self) {
+        make_writable(&self.path);
+        if let Err(err) = std::fs::remove_dir_all(&self.path) {
+            if self.path.exists() {
+                log::warn!(
+                    "Failed to remove sandbox workspace {}: {err}",
+                    self.path.display()
+                );
+            }
+        }
+    }
 }
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
@@ -140,6 +213,26 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
+            "sandbox_exec",
+            "Run a shell command (bash -c) in an isolated Linux sandbox with external network access. The sandbox has bash, python3, curl, git, jq, yt-dlp, and deno installed, but cannot see the bot's files, environment secrets, or other processes. Its working directory /workspace (also mounted at /tmp) persists across sandbox_exec calls within this reply and is deleted when the reply finishes, so you can download a file in one call and process it in the next. Returns JSON with exit_code, signal, timed_out, stdout, stderr, and truncation flags.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute in the sandbox."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": SANDBOX_MIN_TIMEOUT_MS,
+                        "maximum": SANDBOX_MAX_TIMEOUT_MS,
+                        "description": "Optional timeout in milliseconds (default 30000, max 120000)."
+                    }
+                },
+                "required": ["command"]
+            }),
+        ),
+        ToolDefinition::function(
             "wordle_stats",
             "Compute the server's Wordle leaderboard and attach the rendered Wordle score grid image to your reply.",
             json!({
@@ -195,6 +288,7 @@ pub async fn execute_tool(ctx: &mut ToolContext<'_>, name: &str, raw_args: &str)
         "generate_image" => tool_generate_image(ctx, raw_args).await,
         "web_search" => tool_web_search(ctx, raw_args).await,
         "web_fetch" => tool_web_fetch(ctx, raw_args).await,
+        "sandbox_exec" => tool_sandbox_exec(ctx, raw_args).await,
         "wordle_stats" => tool_wordle_stats(ctx, raw_args).await,
         "check_balances" => tool_check_balances(ctx, raw_args).await,
         "get_user_avatar" => tool_get_user_avatar(ctx, raw_args).await,
@@ -460,6 +554,137 @@ async fn tool_web_fetch(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<Str
     Ok(cleaned.chars().take(WEB_FETCH_MAX_CHARS).collect())
 }
 
+#[derive(Deserialize)]
+struct SandboxExecArgs {
+    command: String,
+    timeout_ms: Option<u64>,
+}
+
+async fn tool_sandbox_exec(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<String> {
+    let args: SandboxExecArgs =
+        serde_json::from_str(raw_args).context("parsing sandbox_exec arguments")?;
+    let command = args.command.trim();
+    if command.is_empty() {
+        anyhow::bail!("command must not be empty");
+    }
+    if command.chars().count() > SANDBOX_MAX_COMMAND_CHARS {
+        anyhow::bail!("command is too long (max {SANDBOX_MAX_COMMAND_CHARS} characters)");
+    }
+    let timeout_ms = args
+        .timeout_ms
+        .unwrap_or(SANDBOX_DEFAULT_TIMEOUT_MS)
+        .clamp(SANDBOX_MIN_TIMEOUT_MS, SANDBOX_MAX_TIMEOUT_MS);
+    run_sandboxed_command(
+        command,
+        Duration::from_millis(timeout_ms),
+        ctx.sandbox_workspace,
+    )
+    .await
+}
+
+fn sandbox_bwrap_args(workspace: &Path) -> Vec<OsString> {
+    let ws = workspace.as_os_str().to_owned();
+    let mut args = SANDBOX_BWRAP_ARGS
+        .split_whitespace()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    for dest in ["/workspace", "/tmp"] {
+        args.extend(["--bind".into(), ws.clone(), dest.into()]);
+    }
+    args.extend(SANDBOX_BWRAP_TAIL.split_whitespace().map(OsString::from));
+    args
+}
+
+fn set_limit(resource: libc::__rlimit_resource_t, limit: u64) -> std::io::Result<()> {
+    let limit = limit as libc::rlim_t;
+    let rlimit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    if unsafe { libc::setrlimit(resource, &rlimit) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+async fn run_sandboxed_command(
+    command: &str,
+    timeout: Duration,
+    workspace: &Path,
+) -> Result<String> {
+    let mut cmd = tokio::process::Command::new(SANDBOX_BWRAP_PATH);
+    cmd.args(sandbox_bwrap_args(workspace))
+        .args(["--", "/bin/bash", "-c", command])
+        .current_dir("/")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd.process_group(0);
+
+    let cpu_limit = timeout.as_secs().saturating_add(5).max(1);
+    // SAFETY: only async-signal-safe setrlimit calls run in the pre-exec child.
+    unsafe {
+        cmd.pre_exec(move || {
+            set_limit(libc::RLIMIT_CORE, 0)?;
+            set_limit(libc::RLIMIT_FSIZE, 128 << 20)?;
+            set_limit(libc::RLIMIT_NOFILE, 512)?;
+            set_limit(libc::RLIMIT_CPU, cpu_limit)?;
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().context("spawning bubblewrap sandbox")?;
+    let stdout = child.stdout.take().context("capturing sandbox stdout")?;
+    let stderr = child.stderr.take().context("capturing sandbox stderr")?;
+    let stdout_task = tokio::spawn(read_limited_output(stdout, SANDBOX_MAX_OUTPUT_BYTES));
+    let stderr_task = tokio::spawn(read_limited_output(stderr, SANDBOX_MAX_OUTPUT_BYTES));
+
+    let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(result) => (result.context("waiting for sandboxed command")?, false),
+        Err(_) => {
+            if let Some(pid) = child.id() {
+                // SAFETY: negative pid targets the process group created by process_group(0).
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.start_kill();
+            let status = tokio::time::timeout(Duration::from_secs(2), child.wait()).await??;
+            (status, true)
+        }
+    };
+
+    let (stdout, stdout_truncated) = stdout_task.await.unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_task.await.unwrap_or_default();
+    Ok(json!({
+        "exit_code": status.code(),
+        "signal": status.signal(),
+        "timed_out": timed_out,
+        "stdout": String::from_utf8_lossy(&stdout),
+        "stderr": String::from_utf8_lossy(&stderr),
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated
+    })
+    .to_string())
+}
+
+async fn read_limited_output<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let (mut output, mut truncated) = (Vec::new(), false);
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let keep = limit.saturating_sub(output.len()).min(n);
+        output.extend_from_slice(&buf[..keep]);
+        truncated |= keep < n;
+    }
+    (output, truncated)
+}
+
 #[derive(Deserialize, Default)]
 struct WordleStatsArgs {
     from: Option<String>,
@@ -690,5 +915,59 @@ mod tests {
         assert_eq!(dir.as_deref(), Some("Users: Alice=1, Bob=2"));
         assert_eq!(format_user_directory([]), None);
         assert_eq!(format_timestamp_pacific(1_700_000_000), "11-14 14:13");
+    }
+
+    #[test]
+    fn sandbox_bwrap_args_lock_down_host() {
+        let workspace = Path::new("/tmp/test-sandbox-workspace");
+        let args = sandbox_bwrap_args(workspace);
+        let joined = args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for flag in [
+            "--unshare-all",
+            "--share-net",
+            "--unshare-user",
+            "--disable-userns",
+            "--clearenv",
+            "--cap-drop ALL",
+            "--ro-bind /usr /usr",
+            "--remount-ro /",
+            "--bind /tmp/test-sandbox-workspace /workspace",
+            "--bind /tmp/test-sandbox-workspace /tmp",
+            "--chdir /workspace",
+        ] {
+            assert!(joined.contains(flag), "missing {flag}");
+        }
+        assert!(!joined.contains("--tmpfs"));
+        assert!(!args
+            .windows(2)
+            .any(|pair| pair[0] == "--ro-bind" && pair[1] == "/"));
+    }
+
+    #[test]
+    fn sandbox_workspace_cleans_up_on_drop() {
+        let workspace = SandboxWorkspace::create().unwrap();
+        let path = workspace.path().to_path_buf();
+        std::fs::write(path.join("file.txt"), "hello").unwrap();
+        let locked = path.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("x"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        drop(workspace);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn caps_sandbox_output() {
+        let (out, truncated) = read_limited_output(Cursor::new(vec![b'x'; 100]), 10).await;
+        assert_eq!(out.len(), 10);
+        assert!(truncated);
+
+        let (out, truncated) = read_limited_output(Cursor::new(b"hello".to_vec()), 10).await;
+        assert_eq!(out, b"hello");
+        assert!(!truncated);
     }
 }

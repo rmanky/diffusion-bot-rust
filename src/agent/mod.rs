@@ -22,7 +22,7 @@ use crate::solana::storage::WalletDeriver;
 use self::client::{ChatMessage, OpenCodeClient, StreamDelta, StreamHandler};
 use self::tools::{
     author_label, execute_tool, format_message_line, format_user_directory, ingest_attachments,
-    tool_definitions, ImageStore, OutgoingAttachment, ToolContext,
+    tool_definitions, ImageStore, OutgoingAttachment, SandboxWorkspace, ToolContext,
 };
 
 const MAX_TOOL_ROUNDS: usize = 8;
@@ -507,6 +507,7 @@ impl AgentRuntime {
         images: &mut ImageStore,
     ) -> Result<AgentTurnResult> {
         let tools = tool_definitions();
+        let sandbox_workspace = SandboxWorkspace::create()?;
         let mut tool_ctx = ToolContext {
             invoking_user_id,
             reqwest_client: services.reqwest_client,
@@ -516,6 +517,7 @@ impl AgentRuntime {
             images,
             outgoing_attachments: Vec::new(),
             pending_vision_images: Vec::new(),
+            sandbox_workspace: sandbox_workspace.path(),
         };
 
         let mut live_messages = vec![
@@ -610,6 +612,7 @@ Tools & format:\n\
 - Available tools: `generate_image` (create or edit images using `reference_image_ids` from `[image id=...]` tags), \
 `get_user_avatar` (fetch and visually inspect a user's Discord avatar, returning an `image_id` you can also pass to `generate_image`), \
 `web_search` (current events/facts), `web_fetch` (read shared URLs), \
+`sandbox_exec` (run shell commands in an isolated Linux sandbox with internet access; bash, python3, curl, git, jq, yt-dlp, and deno are available; its /workspace and /tmp persist across sandbox_exec calls during this reply and are cleaned up afterward; the bot's files/secrets are not visible), \
 `wordle_stats` (Wordle leaderboard + score grid), and `check_balances` (Solana token balances).\n\
 - Images from `generate_image` and `wordle_stats` attach automatically; keep your reply brief and don't narrate the prompt or add fake attachment text.\n\
 - You only receive the message that mentioned you and, if it was a reply, the message it replied to. You have no chat history or memory between messages.\n\
@@ -682,7 +685,7 @@ async fn finalize_discord_message(
 fn format_tool_label(name: &str, raw_args: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(raw_args).ok();
     let detail = parsed.as_ref().and_then(|v| {
-        ["prompt", "query", "url", "user_id", "scope"]
+        ["prompt", "query", "url", "command", "user_id", "scope"]
             .iter()
             .find_map(|key| v.get(*key).and_then(Value::as_str))
             .map(|s| truncate_chars(s.trim(), 50))
