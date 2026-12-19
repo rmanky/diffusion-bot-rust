@@ -1,6 +1,5 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose, Engine as _};
-use image::ImageFormat;
 use jiff::Timestamp;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -8,18 +7,17 @@ use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::Cursor;
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use twilight_http::Client as TwilightClient;
-use twilight_model::channel::{Attachment as ChannelAttachment, Message};
+use twilight_model::channel::Message;
 use twilight_model::id::Id;
 use twilight_model::user::User;
 
@@ -29,6 +27,11 @@ use crate::solana::storage::WalletDeriver;
 use crate::utils::google_ai::{self, GoogleAiError, GOOGLE_API_FREE_KEY, GOOGLE_API_PAID_KEY};
 
 use super::client::ToolDefinition;
+use super::workspace::{
+    decode_to_png_bytes, download_bytes_limited, format_byte_size, prepare_visual_for_vision,
+    random_hex, read_workspace_file, sanitize_filename, ReadFileOutcome, SandboxWorkspace,
+    DEFAULT_READ_TEXT_LINES, MAX_IMAGE_DIM, MAX_READ_TEXT_LINES,
+};
 
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -56,8 +59,10 @@ const SANDBOX_BWRAP_TAIL: &str = "
     --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     --setenv HOME /workspace --setenv TMPDIR /tmp --setenv LANG C.UTF-8 --setenv TERM dumb
 ";
-const MAX_IMAGE_DIM: u32 = 1024;
 const MAX_REFERENCE_IMAGES: usize = 6;
+const MAX_AVATAR_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
+const MAX_OUTGOING_ATTACHMENTS: usize = 10;
+const MAX_OUTGOING_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 const IMAGE_GEN_MODEL: &str = "gemini-nano-banana-3";
 
 static SCRIPT_STYLE_RE: Lazy<Regex> = Lazy::new(|| {
@@ -74,94 +79,75 @@ pub struct OutgoingAttachment {
     pub bytes: Vec<u8>,
 }
 
-/// Holds images for the duration of a single message turn only.
-#[derive(Default)]
-pub struct ImageStore {
-    images: HashMap<String, Vec<u8>>,
-}
-
-impl ImageStore {
-    pub fn save_image(&mut self, bytes: &[u8]) -> String {
-        let image_id = format!("img_{}", random_hex(4));
-        self.images.insert(image_id.clone(), bytes.to_vec());
-        image_id
-    }
-
-    pub fn load_image(&self, image_id: &str) -> Result<Vec<u8>> {
-        self.images
-            .get(image_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("Image `{image_id}` is no longer available; images only live for the current message"))
-    }
-}
-
-fn random_hex(num_bytes: usize) -> String {
-    use rand::Rng;
-    let mut bytes = vec![0u8; num_bytes];
-    rand::rng().fill(&mut bytes[..]);
-    hex::encode(bytes)
-}
-
 pub struct ToolContext<'a> {
     pub invoking_user_id: Option<u64>,
     pub reqwest_client: &'a Client,
     pub twilight_client: &'a TwilightClient,
     pub solana_client: Option<&'a Arc<SolanaClient>>,
     pub wallet_deriver: Option<&'a Arc<WalletDeriver>>,
-    pub images: &'a mut ImageStore,
     pub outgoing_attachments: Vec<OutgoingAttachment>,
     pub pending_vision_images: Vec<(String, String)>,
-    pub sandbox_workspace: &'a Path,
-}
-
-/// Per-reply sandbox workspace shared by all `sandbox_exec` calls in one turn.
-pub struct SandboxWorkspace {
-    path: PathBuf,
-}
-
-impl SandboxWorkspace {
-    pub fn create() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("sandbox-{}", random_hex(12)));
-        std::fs::create_dir(&path).context("creating sandbox workspace")?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-        Ok(Self { path })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-fn make_writable(path: &Path) {
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                make_writable(&entry.path());
-            }
-        }
-    }
-}
-
-impl Drop for SandboxWorkspace {
-    fn drop(&mut self) {
-        make_writable(&self.path);
-        if let Err(err) = std::fs::remove_dir_all(&self.path) {
-            if self.path.exists() {
-                log::warn!(
-                    "Failed to remove sandbox workspace {}: {err}",
-                    self.path.display()
-                );
-            }
-        }
-    }
+    pub workspace: &'a SandboxWorkspace,
 }
 
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
+            "read_file",
+            "Read a file from `/workspace` without invoking the shell sandbox. Supports UTF-8 text files (with optional line pagination), static images (loaded directly into vision), and animated GIFs (automatically rendered as a multi-frame contact sheet into vision, with optional frame range zoom). For unsupported binary types, returns file metadata.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file inside `/workspace` (e.g. `attachments/meme.gif`, `/workspace/notes.txt`, `chart.png`)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional 1-based starting line number for text files (default 1)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_READ_TEXT_LINES,
+                        "description": format!("Optional maximum number of lines to return for text files (default {DEFAULT_READ_TEXT_LINES}, max {MAX_READ_TEXT_LINES}).")
+                    },
+                    "start_frame": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional 0-based start frame index when inspecting an animated GIF."
+                    },
+                    "end_frame": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional 0-based inclusive end frame index when inspecting an animated GIF."
+                    }
+                },
+                "required": ["path"]
+            }),
+        ),
+        ToolDefinition::function(
+            "attach_file",
+            "Attach a file from `/workspace` (up to 10 MB) to your Discord reply, such as a chart, edited image, script output, or downloaded file.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file inside `/workspace` to attach."
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional override for the filename shown in Discord."
+                    }
+                },
+                "required": ["path"]
+            }),
+        ),
+        ToolDefinition::function(
             "generate_image",
-            "Generate a new image from a text prompt, or edit/remix up to 6 existing images referenced by their image_id (from user attachments, avatars, or previously generated images). The generated image is automatically attached to your Discord reply.",
+            "Generate a new image from a text prompt, or edit/remix up to 6 existing images referenced by their `/workspace` file paths (e.g. from user attachments, avatars, or previously generated images). The generated image is saved in `/workspace/generated/` and automatically attached to your Discord reply.",
             json!({
                 "type": "object",
                 "properties": {
@@ -174,11 +160,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "4:1", "1:4", "8:1", "1:8"],
                         "description": "Optional aspect ratio for the generated image. Omit to auto-infer or preserve the input image's ratio."
                     },
-                    "reference_image_ids": {
+                    "reference_image_paths": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": MAX_REFERENCE_IMAGES,
-                        "description": "Optional list of up to 6 image_ids (e.g. [\"img_1a2b3c4d\"]) to use as input for image editing or remixing."
+                        "description": "Optional list of up to 6 image paths inside `/workspace` (e.g. [\"/workspace/attachments/photo.png\"]) to use as input for image editing or remixing."
                     }
                 },
                 "required": ["prompt"]
@@ -214,7 +200,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "sandbox_exec",
-            "Run a shell command (bash -c) in an isolated Linux sandbox with external network access. The sandbox has bash, python3, curl, git, jq, yt-dlp, and deno installed, but cannot see the bot's files, environment secrets, or other processes. Its working directory /workspace (also mounted at /tmp) persists across sandbox_exec calls within this reply and is deleted when the reply finishes, so you can download a file in one call and process it in the next. Returns JSON with exit_code, signal, timed_out, stdout, stderr, and truncation flags.",
+            "Run a shell command (bash -c) in an isolated Linux sandbox with external network access. The sandbox has bash, python3, curl, git, jq, yt-dlp, and deno installed, but cannot see the bot's files, environment secrets, or other processes. Its working directory `/workspace` (also mounted at `/tmp`) holds downloaded user attachments in `/workspace/attachments/` and persists across tool calls during this reply, then is cleaned up afterward. Returns JSON with exit_code, signal, timed_out, stdout, stderr, and truncation flags.",
             json!({
                 "type": "object",
                 "properties": {
@@ -269,7 +255,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "get_user_avatar",
-            "Fetch a Discord user's profile avatar so you can visually inspect it and/or pass its returned image_id to generate_image.",
+            "Fetch a Discord user's profile avatar into `/workspace/avatars/` so you can visually inspect it and/or pass its path to `generate_image`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -285,6 +271,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
 
 pub async fn execute_tool(ctx: &mut ToolContext<'_>, name: &str, raw_args: &str) -> String {
     let result = match name {
+        "read_file" => tool_read_file(ctx, raw_args),
+        "attach_file" => tool_attach_file(ctx, raw_args),
         "generate_image" => tool_generate_image(ctx, raw_args).await,
         "web_search" => tool_web_search(ctx, raw_args).await,
         "web_fetch" => tool_web_fetch(ctx, raw_args).await,
@@ -302,80 +290,6 @@ pub async fn execute_tool(ctx: &mut ToolContext<'_>, name: &str, raw_args: &str)
             json!({ "error": format!("{err:#}") }).to_string()
         }
     }
-}
-
-/// Downloads an image URL, resizes it to at most 1024x1024 PNG, keeps it in the
-/// current turn's image store, and returns `(image_id, data_url)`.
-pub async fn download_and_store_image(
-    http: &Client,
-    images: &mut ImageStore,
-    url: &str,
-) -> Result<(String, String)> {
-    let bytes = http
-        .get(url)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .context("downloading attachment")?
-        .error_for_status()
-        .context("attachment download HTTP status")?
-        .bytes()
-        .await
-        .context("reading attachment bytes")?;
-
-    let decoded = image::load_from_memory(&bytes).context("decoding image attachment")?;
-    let resized = decoded.thumbnail(MAX_IMAGE_DIM, MAX_IMAGE_DIM);
-    let mut png_buf = Cursor::new(Vec::new());
-    resized
-        .write_to(&mut png_buf, ImageFormat::Png)
-        .context("encoding PNG")?;
-    let png_bytes = png_buf.into_inner();
-
-    let image_id = images.save_image(&png_bytes);
-    let data_url = format!(
-        "data:image/png;base64,{}",
-        general_purpose::STANDARD.encode(&png_bytes)
-    );
-    Ok((image_id, data_url))
-}
-
-/// Downloads image attachments into the current turn's image store, returning
-/// formatted inline notes and up to `max_inline` base64 data URLs for vision.
-pub async fn ingest_attachments(
-    attachments: &[ChannelAttachment],
-    http: &Client,
-    images: &mut ImageStore,
-    max_inline: usize,
-) -> (Vec<String>, Vec<String>) {
-    let mut notes = Vec::new();
-    let mut data_urls = Vec::new();
-
-    for att in attachments {
-        if is_image_attachment(att.content_type.as_deref(), &att.filename) {
-            match download_and_store_image(http, images, &att.url).await {
-                Ok((img_id, data_url)) => {
-                    notes.push(format!("[image id={img_id} file={}]", att.filename));
-                    if data_urls.len() < max_inline {
-                        data_urls.push(data_url);
-                    }
-                }
-                Err(err) => {
-                    log::warn!(
-                        "Failed to download image attachment {}: {err:#}",
-                        att.filename
-                    );
-                    notes.push(format!(
-                        "[image file={} (failed to download)]",
-                        att.filename
-                    ));
-                }
-            }
-        } else {
-            notes.push(format!("[attachment {}]", att.filename));
-        }
-    }
-
-    (notes, data_urls)
 }
 
 pub fn author_label(user: &User) -> &str {
@@ -429,11 +343,159 @@ fn parse_args_or_default<T: DeserializeOwned + Default>(raw_args: &str, tool: &s
 }
 
 #[derive(Deserialize)]
+struct ReadFileArgs {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    start_frame: Option<usize>,
+    end_frame: Option<usize>,
+}
+
+fn tool_read_file(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<String> {
+    let args: ReadFileArgs =
+        serde_json::from_str(raw_args).context("parsing read_file arguments")?;
+
+    match read_workspace_file(
+        ctx.workspace,
+        &args.path,
+        args.offset,
+        args.limit,
+        args.start_frame,
+        args.end_frame,
+    )? {
+        ReadFileOutcome::Image {
+            display_path,
+            mime_type,
+            width,
+            height,
+            size_bytes,
+            data_url,
+        } => {
+            ctx.pending_vision_images
+                .push((display_path.clone(), data_url));
+            Ok(json!({
+                "type": "image",
+                "status": "loaded_for_vision",
+                "path": display_path,
+                "mime_type": mime_type,
+                "width": width,
+                "height": height,
+                "size_bytes": size_bytes
+            })
+            .to_string())
+        }
+        ReadFileOutcome::AnimatedGif {
+            display_path,
+            total_frames,
+            sampled_frames,
+            cols,
+            rows,
+            size_bytes,
+            data_url,
+        } => {
+            let label = format!(
+                "{display_path} ({cols}x{rows} contact sheet of frames {:?} out of {total_frames}, left-to-right, top-to-bottom)",
+                sampled_frames
+            );
+            ctx.pending_vision_images.push((label, data_url));
+            Ok(json!({
+                "type": "animated_gif",
+                "status": "loaded_for_vision",
+                "path": display_path,
+                "total_frames": total_frames,
+                "sampled_frames": sampled_frames,
+                "layout": format!("{cols}x{rows} left-to-right, top-to-bottom"),
+                "size_bytes": size_bytes
+            })
+            .to_string())
+        }
+        ReadFileOutcome::Text {
+            display_path,
+            start_line,
+            end_line,
+            total_lines,
+            truncated,
+            size_bytes,
+            content,
+        } => Ok(json!({
+            "type": "text",
+            "path": display_path,
+            "start_line": start_line,
+            "end_line": end_line,
+            "total_lines": total_lines,
+            "truncated": truncated,
+            "size_bytes": size_bytes,
+            "content": content
+        })
+        .to_string()),
+        ReadFileOutcome::Binary {
+            display_path,
+            mime_type,
+            size_bytes,
+        } => Ok(json!({
+            "type": "binary",
+            "path": display_path,
+            "mime_type": mime_type,
+            "size_bytes": size_bytes,
+            "note": "Binary file format is not directly readable by read_file; use sandbox_exec to inspect it if needed."
+        })
+        .to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AttachFileArgs {
+    path: String,
+    filename: Option<String>,
+}
+
+fn tool_attach_file(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<String> {
+    let args: AttachFileArgs =
+        serde_json::from_str(raw_args).context("parsing attach_file arguments")?;
+
+    if ctx.outgoing_attachments.len() >= MAX_OUTGOING_ATTACHMENTS {
+        bail!("Cannot attach more than {MAX_OUTGOING_ATTACHMENTS} files per Discord reply");
+    }
+
+    let (host_path, display_path) = ctx.workspace.resolve_existing_file(&args.path)?;
+    let size_bytes = fs::metadata(&host_path)
+        .context("reading file metadata")?
+        .len();
+    if size_bytes > MAX_OUTGOING_ATTACHMENT_BYTES {
+        bail!(
+            "File `{display_path}` is too large ({}) to attach to Discord (max {})",
+            format_byte_size(size_bytes),
+            format_byte_size(MAX_OUTGOING_ATTACHMENT_BYTES)
+        );
+    }
+
+    let bytes = fs::read(&host_path).context("reading file to attach")?;
+    let default_name = host_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment");
+    let filename = sanitize_filename(args.filename.as_deref().unwrap_or(default_name));
+
+    ctx.outgoing_attachments.push(OutgoingAttachment {
+        filename: filename.clone(),
+        bytes,
+    });
+
+    Ok(json!({
+        "status": "attached",
+        "path": display_path,
+        "filename": filename,
+        "size_bytes": size_bytes
+    })
+    .to_string())
+}
+
+#[derive(Deserialize)]
 struct GenerateImageArgs {
     prompt: String,
     aspect_ratio: Option<String>,
     #[serde(default)]
-    reference_image_ids: Vec<String>,
+    reference_image_paths: Vec<String>,
 }
 
 async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<String> {
@@ -441,9 +503,13 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
         serde_json::from_str(raw_args).context("parsing generate_image arguments")?;
 
     let mut parts = Vec::new();
-    for image_id in args.reference_image_ids.iter().take(MAX_REFERENCE_IMAGES) {
-        let bytes = ctx.images.load_image(image_id)?;
-        let encoded = general_purpose::STANDARD.encode(&bytes);
+    for raw_path in args.reference_image_paths.iter().take(MAX_REFERENCE_IMAGES) {
+        let (host_path, _) = ctx.workspace.resolve_existing_file(raw_path)?;
+        let raw_bytes = fs::read(&host_path)
+            .with_context(|| format!("reading reference image `{raw_path}`"))?;
+        let png_bytes = decode_to_png_bytes(&raw_bytes, MAX_IMAGE_DIM)
+            .with_context(|| format!("decoding reference image `{raw_path}`"))?;
+        let encoded = general_purpose::STANDARD.encode(&png_bytes);
         parts.push(json!({
             "inline_data": {
                 "mime_type": "image/png",
@@ -465,8 +531,16 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
     .await
     .map_err(|e: GoogleAiError| anyhow!(e.message))?;
 
-    let image_id = ctx.images.save_image(&png_bytes);
-    let filename = format!("{image_id}.png");
+    let preferred_name = format!("gen_{}.png", random_hex(4));
+    let (host_path, display_path) =
+        ctx.workspace
+            .save_file("generated", &preferred_name, &png_bytes)?;
+    let filename = host_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&preferred_name)
+        .to_string();
+
     ctx.outgoing_attachments.push(OutgoingAttachment {
         filename: filename.clone(),
         bytes: png_bytes,
@@ -474,7 +548,7 @@ async fn tool_generate_image(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resul
 
     Ok(json!({
         "status": "generated_and_attached",
-        "image_id": image_id,
+        "path": display_path,
         "filename": filename,
         "model": model,
         "tier": tier_used
@@ -515,7 +589,7 @@ async fn tool_web_fetch(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<Str
         serde_json::from_str(raw_args).context("parsing web_fetch arguments")?;
     let url = args.url.trim();
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        anyhow::bail!("URL must start with http:// or https://");
+        bail!("URL must start with http:// or https://");
     }
 
     let response = ctx
@@ -539,7 +613,7 @@ async fn tool_web_fetch(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<Str
         .to_string();
 
     if !status.is_success() {
-        anyhow::bail!("HTTP error {status} fetching {url}");
+        bail!("HTTP error {status} fetching {url}");
     }
 
     let bytes = response.bytes().await.context("reading response body")?;
@@ -565,10 +639,10 @@ async fn tool_sandbox_exec(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<
         serde_json::from_str(raw_args).context("parsing sandbox_exec arguments")?;
     let command = args.command.trim();
     if command.is_empty() {
-        anyhow::bail!("command must not be empty");
+        bail!("command must not be empty");
     }
     if command.chars().count() > SANDBOX_MAX_COMMAND_CHARS {
-        anyhow::bail!("command is too long (max {SANDBOX_MAX_COMMAND_CHARS} characters)");
+        bail!("command is too long (max {SANDBOX_MAX_COMMAND_CHARS} characters)");
     }
     let timeout_ms = args
         .timeout_ms
@@ -577,7 +651,7 @@ async fn tool_sandbox_exec(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<
     run_sandboxed_command(
         command,
         Duration::from_millis(timeout_ms),
-        ctx.sandbox_workspace,
+        ctx.workspace.path(),
     )
     .await
 }
@@ -700,20 +774,17 @@ async fn tool_wordle_stats(ctx: &mut ToolContext<'_>, raw_args: &str) -> Result<
     )
     .await?;
 
-    let image_id = Some(ctx.images.save_image(&png));
+    let (_, display_path) = ctx
+        .workspace
+        .save_file("", "wordle-score-grid.png", &png)?;
     ctx.outgoing_attachments.push(OutgoingAttachment {
         filename: "wordle-score-grid.png".to_string(),
         bytes: png,
     });
 
     let resolved_description = replace_mentions_with_names(ctx.twilight_client, &description).await;
-    let img_note = match image_id {
-        Some(id) => format!(" (score grid image attached as image_id={id})"),
-        None => " (score grid image attached)".to_string(),
-    };
-
     Ok(format!(
-        "Wordle leaderboard{img_note}:\n{resolved_description}"
+        "Wordle leaderboard (score grid image attached and saved at {display_path}):\n{resolved_description}"
     ))
 }
 
@@ -791,22 +862,30 @@ async fn tool_get_user_avatar(ctx: &mut ToolContext<'_>, raw_args: &str) -> Resu
         }
     };
 
-    let (image_id, data_url) =
-        download_and_store_image(ctx.reqwest_client, ctx.images, &avatar_url).await?;
+    let raw_bytes =
+        download_bytes_limited(ctx.reqwest_client, &avatar_url, MAX_AVATAR_DOWNLOAD_BYTES).await?;
+    let png_bytes = decode_to_png_bytes(&raw_bytes, MAX_IMAGE_DIM)?;
+    let visual = prepare_visual_for_vision(&png_bytes, None, None)?;
+
     let display_name = stats::display_name_for_id(target_user_id)
         .map(str::to_string)
         .unwrap_or_else(|| author_label(&user).to_string());
 
+    let preferred_name = format!("{display_name}.png");
+    let (_, display_path) = ctx
+        .workspace
+        .save_file("avatars", &preferred_name, &png_bytes)?;
+
     ctx.pending_vision_images.push((
-        format!("Avatar of {display_name} (image_id={image_id})"),
-        data_url,
+        format!("Avatar of {display_name} ({display_path})"),
+        visual.data_url().to_string(),
     ));
 
     Ok(json!({
         "status": "loaded_for_vision",
         "user_id": target_user_id.to_string(),
         "name": display_name,
-        "image_id": image_id
+        "path": display_path
     })
     .to_string())
 }
@@ -856,16 +935,6 @@ async fn replace_mentions_with_names(twilight_client: &TwilightClient, text: &st
     out
 }
 
-pub fn is_image_attachment(content_type: Option<&str>, filename: &str) -> bool {
-    if content_type.is_some_and(|ct| ct.starts_with("image/")) {
-        return true;
-    }
-    let lower = filename.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".webp", ".gif"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-}
-
 fn strip_html(html: &str) -> String {
     let no_scripts = SCRIPT_STYLE_RE.replace_all(html, " ");
     let no_tags = TAG_RE.replace_all(&no_scripts, "\n");
@@ -892,6 +961,23 @@ fn strip_html(html: &str) -> String {
 mod tests {
     use super::*;
 
+    fn test_ctx<'a>(
+        reqwest_client: &'a Client,
+        twilight_client: &'a TwilightClient,
+        workspace: &'a SandboxWorkspace,
+    ) -> ToolContext<'a> {
+        ToolContext {
+            invoking_user_id: None,
+            reqwest_client,
+            twilight_client,
+            solana_client: None,
+            wallet_deriver: None,
+            outgoing_attachments: Vec::new(),
+            pending_vision_images: Vec::new(),
+            workspace,
+        }
+    }
+
     #[test]
     fn strips_html_cleanly() {
         let html = "<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello &amp; Welcome</h1><p>Test   text</p></body></html>";
@@ -900,13 +986,6 @@ mod tests {
         assert!(text.contains("Test text"));
         assert!(!text.contains("alert"));
         assert!(!text.contains("color:red"));
-    }
-
-    #[test]
-    fn detects_image_attachments() {
-        assert!(is_image_attachment(Some("image/png"), "file.bin"));
-        assert!(is_image_attachment(None, "photo.WEBP"));
-        assert!(!is_image_attachment(Some("text/plain"), "notes.txt"));
     }
 
     #[test]
@@ -947,27 +1026,68 @@ mod tests {
             .any(|pair| pair[0] == "--ro-bind" && pair[1] == "/"));
     }
 
-    #[test]
-    fn sandbox_workspace_cleans_up_on_drop() {
-        let workspace = SandboxWorkspace::create().unwrap();
-        let path = workspace.path().to_path_buf();
-        std::fs::write(path.join("file.txt"), "hello").unwrap();
-        let locked = path.join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::write(locked.join("x"), "x").unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-        drop(workspace);
-        assert!(!path.exists());
-    }
-
     #[tokio::test]
     async fn caps_sandbox_output() {
-        let (out, truncated) = read_limited_output(Cursor::new(vec![b'x'; 100]), 10).await;
+        let (out, truncated) = read_limited_output(std::io::Cursor::new(vec![b'x'; 100]), 10).await;
         assert_eq!(out.len(), 10);
         assert!(truncated);
 
-        let (out, truncated) = read_limited_output(Cursor::new(b"hello".to_vec()), 10).await;
+        let (out, truncated) = read_limited_output(std::io::Cursor::new(b"hello".to_vec()), 10).await;
         assert_eq!(out, b"hello");
         assert!(!truncated);
+    }
+
+    #[tokio::test]
+    async fn read_file_and_attach_file_work_against_workspace() {
+        let reqwest_client = Client::new();
+        let twilight_client = TwilightClient::new("dummy".to_string());
+        let workspace = SandboxWorkspace::create().unwrap();
+        let mut ctx = test_ctx(&reqwest_client, &twilight_client, &workspace);
+
+        workspace
+            .save_file("attachments", "hello.txt", b"first\nsecond\nthird")
+            .unwrap();
+
+        let out = tool_read_file(
+            &mut ctx,
+            r#"{"path":"attachments/hello.txt","offset":2,"limit":2}"#,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["type"], "text");
+        assert_eq!(parsed["content"], "second\nthird");
+        assert_eq!(parsed["truncated"], false);
+
+        // Create a tiny PNG and verify read_file loads it into pending_vision_images
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            4,
+            image::Rgba([0, 128, 255, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+        workspace.save_file("", "plot.png", &png_bytes).unwrap();
+
+        let img_out = tool_read_file(&mut ctx, r#"{"path":"/workspace/plot.png"}"#).unwrap();
+        let img_parsed: serde_json::Value = serde_json::from_str(&img_out).unwrap();
+        assert_eq!(img_parsed["type"], "image");
+        assert_eq!(img_parsed["status"], "loaded_for_vision");
+        assert_eq!(ctx.pending_vision_images.len(), 1);
+
+        // Attach the plot to Discord
+        let att_out =
+            tool_attach_file(&mut ctx, r#"{"path":"plot.png","filename":"my_chart.png"}"#).unwrap();
+        let att_parsed: serde_json::Value = serde_json::from_str(&att_out).unwrap();
+        assert_eq!(att_parsed["status"], "attached");
+        assert_eq!(att_parsed["filename"], "my_chart.png");
+        assert_eq!(ctx.outgoing_attachments.len(), 1);
+        assert_eq!(ctx.outgoing_attachments[0].filename, "my_chart.png");
+        assert_eq!(ctx.outgoing_attachments[0].bytes, png_bytes);
+
+        // Escapes and missing files fail cleanly
+        assert!(tool_read_file(&mut ctx, r#"{"path":"/etc/passwd"}"#).is_err());
+        assert!(tool_attach_file(&mut ctx, r#"{"path":"../Cargo.toml"}"#).is_err());
+        assert!(tool_attach_file(&mut ctx, r#"{"path":"missing.png"}"#).is_err());
     }
 }

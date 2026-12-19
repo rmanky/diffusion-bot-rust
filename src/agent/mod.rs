@@ -1,5 +1,6 @@
 pub mod client;
 pub mod tools;
+pub mod workspace;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -21,11 +22,14 @@ use crate::solana::storage::WalletDeriver;
 
 use self::client::{ChatMessage, OpenCodeClient, StreamDelta, StreamHandler};
 use self::tools::{
-    author_label, execute_tool, format_message_line, format_user_directory, ingest_attachments,
-    tool_definitions, ImageStore, OutgoingAttachment, SandboxWorkspace, ToolContext,
+    author_label, execute_tool, format_message_line, format_user_directory, tool_definitions,
+    OutgoingAttachment, ToolContext,
 };
+use self::workspace::{ingest_attachments, SandboxWorkspace};
 
-const MAX_TOOL_ROUNDS: usize = 8;
+const MAX_TOOL_CALLS: usize = 16;
+const MAX_POST_LIMIT_ROUNDS: usize = 2;
+const TOOL_LIMIT_ERROR: &str = r#"{"error":"Maximum tool call limit reached for this reply. Do not call any more tools; answer the user now using the information you already have."}"#;
 const MAX_INLINE_IMAGES: usize = 4;
 const DISCORD_CHUNK_LIMIT: usize = 1950;
 const INITIAL_STATUS_TEXT: &str = "-# Thinking...";
@@ -431,8 +435,7 @@ impl AgentRuntime {
         services: &AgentServices<'_>,
         status_msg_id: Option<Id<MessageMarker>>,
     ) -> Result<AgentTurnResult> {
-        let channel_id = trigger.channel_id;
-        let mut images = ImageStore::default();
+        let workspace = SandboxWorkspace::create()?;
         let mut image_data_urls: Vec<String> = Vec::new();
         let mut sections: Vec<String> = Vec::new();
 
@@ -449,7 +452,7 @@ impl AgentRuntime {
             let (ref_notes, ref_imgs) = ingest_attachments(
                 &referenced.attachments,
                 services.reqwest_client,
-                &mut images,
+                &workspace,
                 MAX_INLINE_IMAGES,
             )
             .await;
@@ -464,7 +467,7 @@ impl AgentRuntime {
         let (trigger_notes, trigger_images) = ingest_attachments(
             &trigger.attachments,
             services.reqwest_client,
-            &mut images,
+            &workspace,
             remaining_image_slots,
         )
         .await;
@@ -482,42 +485,31 @@ impl AgentRuntime {
         ));
 
         let user_msg = ChatMessage::user_multimodal(sections.join("\n\n"), image_data_urls);
-        let request_id = format!("msg-{}", trigger.id.get());
 
-        self.run_turn_loop(
-            user_msg,
-            channel_id,
-            &request_id,
-            Some(trigger.author.id.get()),
-            services,
-            status_msg_id,
-            &mut images,
-        )
-        .await
+        self.run_turn_loop(user_msg, trigger, services, status_msg_id, &workspace)
+            .await
     }
 
     async fn run_turn_loop(
         &self,
         user_msg: ChatMessage,
-        channel_id: Id<ChannelMarker>,
-        request_id: &str,
-        invoking_user_id: Option<u64>,
+        trigger: &Message,
         services: &AgentServices<'_>,
         status_msg_id: Option<Id<MessageMarker>>,
-        images: &mut ImageStore,
+        workspace: &SandboxWorkspace,
     ) -> Result<AgentTurnResult> {
+        let channel_id = trigger.channel_id;
+        let request_id = format!("msg-{}", trigger.id.get());
         let tools = tool_definitions();
-        let sandbox_workspace = SandboxWorkspace::create()?;
         let mut tool_ctx = ToolContext {
-            invoking_user_id,
+            invoking_user_id: Some(trigger.author.id.get()),
             reqwest_client: services.reqwest_client,
             twilight_client: services.twilight_client,
             solana_client: services.solana_client,
             wallet_deriver: services.wallet_deriver,
-            images,
             outgoing_attachments: Vec::new(),
             pending_vision_images: Vec::new(),
-            sandbox_workspace: sandbox_workspace.path(),
+            workspace,
         };
 
         let mut live_messages = vec![
@@ -525,13 +517,17 @@ impl AgentRuntime {
             user_msg,
         ];
         let mut progress = LiveProgress::new(services.twilight_client, channel_id, status_msg_id);
+        let mut tool_calls_executed: usize = 0;
+        let mut post_limit_rounds: usize = 0;
+        let mut round: usize = 0;
         let mut final_reply = None;
 
-        for round in 0..MAX_TOOL_ROUNDS {
+        loop {
+            round += 1;
             progress.state.start_round();
             let reply = self
                 .client
-                .chat_completion_streaming(request_id, &live_messages, &tools, &mut progress)
+                .chat_completion_streaming(&request_id, &live_messages, &tools, &mut progress)
                 .await?;
 
             let calls = reply.tool_calls.clone().unwrap_or_default();
@@ -540,23 +536,34 @@ impl AgentRuntime {
                 break;
             }
 
+            let tool_names: Vec<&str> = calls.iter().map(|c| c.function.name.as_str()).collect();
             log::info!(
-                "Agent round {} executing {} tool call(s) in channel {}",
-                round + 1,
+                "Agent round {} executing {} tool call(s) [{}] in channel {} ({}/{} used)",
+                round,
                 calls.len(),
-                channel_id.get()
+                tool_names.join(", "),
+                channel_id.get(),
+                tool_calls_executed,
+                MAX_TOOL_CALLS
             );
 
             live_messages.push(reply);
 
+            let mut hit_limit_this_round = false;
             for call in calls {
                 let tool_name = call.function.name.clone();
-                let label = format_tool_label(&tool_name, &call.function.arguments);
-
-                progress.on_tool_start(label.clone()).await;
-                let output =
-                    execute_tool(&mut tool_ctx, &tool_name, &call.function.arguments).await;
-                progress.on_tool_finish(label).await;
+                let output = if tool_calls_executed >= MAX_TOOL_CALLS {
+                    hit_limit_this_round = true;
+                    TOOL_LIMIT_ERROR.to_string()
+                } else {
+                    tool_calls_executed += 1;
+                    let label = format_tool_label(&tool_name, &call.function.arguments);
+                    progress.on_tool_start(label.clone()).await;
+                    let out =
+                        execute_tool(&mut tool_ctx, &tool_name, &call.function.arguments).await;
+                    progress.on_tool_finish(label).await;
+                    out
+                };
 
                 live_messages.push(ChatMessage::tool_result(call.id, tool_name, output));
             }
@@ -572,21 +579,28 @@ impl AgentRuntime {
                     data_urls,
                 ));
             }
+
+            if hit_limit_this_round {
+                post_limit_rounds += 1;
+                log::warn!(
+                    "Agent hit tool call limit ({MAX_TOOL_CALLS}) in channel {} (post-limit round {}/{})",
+                    channel_id.get(),
+                    post_limit_rounds,
+                    MAX_POST_LIMIT_ROUNDS
+                );
+                if post_limit_rounds > MAX_POST_LIMIT_ROUNDS {
+                    break;
+                }
+            }
         }
 
-        // If the model hit MAX_TOOL_ROUNDS without a final reply, ask once more with tools disabled.
-        let final_reply = match final_reply {
-            Some(reply) => reply,
-            None => {
-                progress.state.start_round();
-                self.client
-                    .chat_completion_streaming(request_id, &live_messages, &[], &mut progress)
-                    .await?
-            }
+        let text = match final_reply {
+            Some(reply) => reply.text_content().trim().to_string(),
+            None => "I hit my tool-call limit before I could finish. Feel free to ask a follow-up and I'll pick up from there.".to_string(),
         };
 
         Ok(AgentTurnResult {
-            text: final_reply.text_content().trim().to_string(),
+            text,
             attachments: tool_ctx.outgoing_attachments,
         })
     }
@@ -609,12 +623,15 @@ Style:\n\
 - Never ping people with `<@ID>`, and don't address the person you're replying to by name unless needed to clarify who you mean.\n\
 - Reply with plain message text only; never prefix your reply with a timestamp or username.\n\n\
 Tools & format:\n\
-- Available tools: `generate_image` (create or edit images using `reference_image_ids` from `[image id=...]` tags), \
-`get_user_avatar` (fetch and visually inspect a user's Discord avatar, returning an `image_id` you can also pass to `generate_image`), \
+- Available tools: `read_file` (read text files, view static images, or inspect animated GIFs as multi-frame contact sheets from `/workspace`; use this to inspect images/GIFs and feel free to use it for text files instead of shelling out), \
+`attach_file` (attach any file from `/workspace`, up to 10 MB, to your Discord reply), \
+`generate_image` (create or edit images using `reference_image_paths` in `/workspace`), \
+`get_user_avatar` (fetch a user's Discord avatar into `/workspace/avatars/` for vision or `generate_image`), \
 `web_search` (current events/facts), `web_fetch` (read shared URLs), \
-`sandbox_exec` (run shell commands in an isolated Linux sandbox with internet access; bash, python3, curl, git, jq, yt-dlp, and deno are available; its /workspace and /tmp persist across sandbox_exec calls during this reply and are cleaned up afterward; the bot's files/secrets are not visible), \
+`sandbox_exec` (run shell commands in an isolated Linux sandbox with internet access; bash, python3, curl, git, jq, yt-dlp, and deno are available; its `/workspace` and `/tmp` persist across tool calls during this reply and are cleaned up afterward; the bot's files/secrets are not visible), \
 `wordle_stats` (Wordle leaderboard + score grid), and `check_balances` (Solana token balances).\n\
-- Images from `generate_image` and `wordle_stats` attach automatically; keep your reply brief and don't narrate the prompt or add fake attachment text.\n\
+- User attachments are automatically saved in `/workspace/attachments/` (static images and animated GIF contact sheets are also shown inline when possible).\n\
+- Images from `generate_image` and `wordle_stats` attach automatically (use `attach_file` for any other file you create in `/workspace`); keep your reply brief and don't narrate image prompts or add fake attachment text.\n\
 - You only receive the message that mentioned you and, if it was a reply, the message it replied to. You have no chat history or memory between messages.\n\
 - Messages use `[MM-DD HH:MM] Name: text` (Pacific time) with a `Users: Name=ID` header (IDs are only for tool arguments)."
     )
@@ -685,7 +702,7 @@ async fn finalize_discord_message(
 fn format_tool_label(name: &str, raw_args: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(raw_args).ok();
     let detail = parsed.as_ref().and_then(|v| {
-        ["prompt", "query", "url", "command", "user_id", "scope"]
+        ["prompt", "query", "url", "path", "command", "user_id", "scope"]
             .iter()
             .find_map(|key| v.get(*key).and_then(Value::as_str))
             .map(|s| truncate_chars(s.trim(), 50))
@@ -827,6 +844,14 @@ mod tests {
         assert_eq!(
             format_tool_label("web_search", r#"{"query":"seattle weather"}"#),
             "web_search(\"seattle weather\")"
+        );
+        assert_eq!(
+            format_tool_label("read_file", r#"{"path":"attachments/meme.gif"}"#),
+            "read_file(\"attachments/meme.gif\")"
+        );
+        assert_eq!(
+            format_tool_label("attach_file", r#"{"path":"chart.png"}"#),
+            "attach_file(\"chart.png\")"
         );
         assert_eq!(format_tool_label("wordle_stats", "{}"), "wordle_stats");
 
